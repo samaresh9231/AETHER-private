@@ -207,8 +207,15 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
     val track = state.current ?: return
     // Now Playing stays made while it's closed: building it was most of its first frame (~55 ms), and
     // letting it all go most of its last (~50 ms). What moves by itself in it rests while it's closed,
-    // and what it fetches (a film, a video, the words) waits until it's been opened, as before.
+    // and what it fetches (a film, a video, the words) waits until the opening flight lands so the
+    // 120Hz transition never stalls on frame 1.
     val shown by remember { derivedStateOf { player.visible } }
+    val moving by remember { derivedStateOf { player.value < 0.999f } }
+    var landed by remember { mutableStateOf(false) }
+    LaunchedEffect(shown, moving) {
+        if (!shown) landed = false
+        else if (!moving) landed = true
+    }
     // Closed, the dial holds where it was: the song's place moves four times a second, and Now Playing
     // stays in the picture while it's closed, so a dial following it would be drawn again unseen.
     val position = container.playback.position.collectAsStateWithLifecycle()
@@ -246,12 +253,13 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
     val scope = rememberCoroutineScope()
     val liked by container.library.isLiked(track.id).collectAsStateWithLifecycle(false)
     // Dynamic 3-tone smoke palette extracted directly from the playing track's cover artwork.
+    // Exposed as draw-phase State<Color> holders so color transitions never recompose NowPlaying.
     val smokePalette = rememberCoverSmokePalette(track)
     // A video plays without lyrics: its sound runs to its own clock (an intro, a scene, a longer cut),
     // so words timed to the song drift from it, and a video's title finds other songs' words. Nothing
     // is asked for one; the key says so, and the words close if one comes on.
     val playingVideo = track.isVideo
-    val lyrics = rememberLyrics(track, fetch = shown && !playingVideo)
+    val lyrics = rememberLyrics(track, fetch = landed && !playingVideo)
     LaunchedEffect(playingVideo) { if (playingVideo && lyricsPane.visible) lyricsPane.hide() }
     // Closed, it comes back as it always has: no words and no Up next left open under it.
     LaunchedEffect(shown) {
@@ -282,7 +290,6 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
         var scrubbing by remember { mutableStateOf(false) }
         val lyricsUp by remember { derivedStateOf { lyricsPane.value >= 0.999f } }
         // While it's being pulled too: the print's grain would have all its glass drawn again under the finger.
-        val moving by remember { derivedStateOf { player.value < 0.999f } }
         val still = queueSheet.visible || castSheet.visible || lyricsPane.visible || menu != null || scrubbing || moving
         val hidden = { lyricsPane.value >= 0.999f && !lyricsPane.holding }
         // Growing out of the mini player ([window]): the window opens and shows what's in it, everything
@@ -345,7 +352,7 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
                         SongFilm(
                             film,
                             playing = state.isPlaying && !still && !lyricsUp && !morph.carrying,
-                            ready = shown,
+                            ready = landed,
                             onGone = { films.remove(film) },
                             fade = stage.filmFade,
                             modifier = Modifier.fillMaxWidth().height(stage.filmFoot).graphicsLayer { alpha = (1f - (videos.maxOfOrNull { it.up.value } ?: 0f).coerceIn(0f, 1f)) * morph.veil.floatValue * grown(Growth::film) },
@@ -358,7 +365,7 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
                         MusicVideo(
                             slot,
                             playing = state.isPlaying && !lyricsUp && !queueSheet.visible && shown,
-                            allowed = shown,
+                            allowed = landed,
                             onGone = { videos.remove(slot) },
                             onFailed = { actions.keep.note("This video won't play here, so its cover stays") },
                             modifier = Modifier.at(stage.screen).graphicsLayer { alpha = grown(Growth::film) },
@@ -394,8 +401,9 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
                         val up = maxOf(film, videos.maxOfOrNull { it.up.value } ?: 0f)
                         // In flight the print is itself, whatever plays over it at rest: it gives way to the song's
                         // film or video over the last of the way in, as they come up ([Growth.film]), and comes
-                        // back from under them over the first of the way out.
-                        if (window != null) up * Growth.film(player.value) else up
+                        // back from under them over the first of the way out. Skipping player.value when no film/video
+                        // is up avoids invalidating the recorded Print texture during flight.
+                        if (up <= 0.0005f) 0f else if (window != null) up * Growth.film(player.value) else up
                     },
                     index = state.index,
                     treatment = treatment,
@@ -406,20 +414,24 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
                     modifier = Modifier
                         .at(printSpot)
                         .onPlaced { actions.keep.cover = it }
-                        // Its drawing is kept: while the window grows or shrinks it's drawn flying, over
-                        // everything else, and here only at rest. The same drawing both ways, so it lands as itself.
+                        // Recorded into its GraphicsLayer only when Print's own content changes—never
+                        // re-recorded per flight frame. The sibling Spacer below draws it at rest;
+                        // FlyingPrint draws the exact same texture in flight.
                         .then(if (window != null) Modifier.drawWithContent {
                             printDrawing.record { this@drawWithContent.drawContent() }
-                            if (!printFlying()) drawLayer(printDrawing)
-                        }.graphicsLayer {
-                            // In flight it's one texture, drawn once at its own size and then only moved:
-                            // drawn at a new size every frame, its shader, its picture and its words were
-                            // all made again each frame (a print-sized upload, frames of 30-45 ms on the GPU).
-                            compositingStrategy = if (printFlying()) CompositingStrategy.Offscreen else CompositingStrategy.Auto
                         } else Modifier),
                 )
-                // Only while Now Playing is up: its dots are made ahead and follow the music frame by frame.
-                if (shown) CoverMorph(
+                if (window != null) {
+                    Spacer(
+                        Modifier
+                            .at(printSpot)
+                            .drawBehind {
+                                if (!printFlying()) drawLayer(printDrawing)
+                            },
+                    )
+                }
+                // Only once Now Playing has landed: its dots are made ahead and follow the music frame by frame.
+                if (landed) CoverMorph(
                     blends = container.playback.automixBlend,
                     planned = container.playback.automixPlanned,
                     queue = state.queue,
@@ -431,7 +443,7 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
                 Song(
                     track = track,
                     state = state,
-                    moving = shown,
+                    moving = landed,
                     onArtist = { track.artists.firstOrNull { it.id != null }?.id?.let { actions.go(Route.Artist(it)) } },
                     onAlbum = { track.album?.id?.let { actions.go(Route.Album(it)) } },
                     modifier = Modifier.at(stage.song).bloom(window, player),
@@ -521,8 +533,10 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
                 GlassCircle(Glyph.Next, "Next", { haptics.strong(); actions.playback.next() }, Modifier.at(stage.next), size = stage.key, iconSize = 19.dp, backdrop = null)
                }
                if (window != null) {
-                   val place = with(density) { Rect(printSpot.x.toPx(), printSpot.y.toPx(), (printSpot.x + printSpot.w).toPx(), (printSpot.y + printSpot.h).toPx()) }
-                   val corner = with(density) { PrintCorner.toPx() }
+                   val place = remember(printSpot, density) {
+                       with(density) { Rect(printSpot.x.toPx(), printSpot.y.toPx(), (printSpot.x + printSpot.w).toPx(), (printSpot.y + printSpot.h).toPx()) }
+                   }
+                   val corner = remember(density) { with(density) { PrintCorner.toPx() } }
                    // The print in flight, over everything it passes (the song's lines, the ring), as the
                    // flying thing always is; then the pill's own cover over it, for the first moment.
                    FlyingPrint(window, printDrawing, place, corner, Modifier.fillMaxSize())
@@ -691,13 +705,19 @@ private fun Drift(modifier: Modifier = Modifier, moving: Boolean = true, content
         modifier
             .fillMaxWidth()
             .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-            .drawWithContent {
-                drawContent()
+            .drawWithCache {
                 val fade = 18.dp.toPx().coerceAtMost(size.width / 4f)
-                drawRect(
-                    Brush.horizontalGradient(0f to Color.Transparent, fade / size.width to Color.Black, 1f - fade / size.width to Color.Black, 1f to Color.Transparent),
-                    blendMode = BlendMode.DstIn,
+                val stop = if (size.width > 0f) (fade / size.width).coerceIn(0.001f, 0.49f) else 0.001f
+                val fadeBrush = Brush.horizontalGradient(
+                    0f to Color.Transparent,
+                    stop to Color.Black,
+                    1f - stop to Color.Black,
+                    1f to Color.Transparent,
                 )
+                onDrawWithContent {
+                    drawContent()
+                    drawRect(fadeBrush, blendMode = BlendMode.DstIn)
+                }
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -1526,6 +1546,17 @@ private data class CoverSmokePalette(
     val highlight: Color,
 )
 
+@androidx.compose.runtime.Stable
+private class AnimatedSmokePalette(
+    private val primaryState: State<Color>,
+    private val secondaryState: State<Color>,
+    private val highlightState: State<Color>,
+) {
+    val primary: Color get() = primaryState.value
+    val secondary: Color get() = secondaryState.value
+    val highlight: Color get() = highlightState.value
+}
+
 private val DefaultSmokePalette = CoverSmokePalette(
     primary = Color(0xFFB8C4D8),
     secondary = Color(0xFF7B8AA3),
@@ -1533,7 +1564,7 @@ private val DefaultSmokePalette = CoverSmokePalette(
 )
 
 @Composable
-private fun rememberCoverSmokePalette(track: Track): CoverSmokePalette {
+private fun rememberCoverSmokePalette(track: Track): AnimatedSmokePalette {
     val picture = app.aether.core.designsystem.art.rememberPicture(
         track.artwork.url(PillCoverPx),
         PillCoverPx,
@@ -1548,10 +1579,10 @@ private fun rememberCoverSmokePalette(track: Track): CoverSmokePalette {
         if (extracted != null) target = extracted
     }
 
-    val c1 by animateColorAsState(target.primary, tween(950), label = "smokePrimary")
-    val c2 by animateColorAsState(target.secondary, tween(950), label = "smokeSecondary")
-    val c3 by animateColorAsState(target.highlight, tween(950), label = "smokeHighlight")
-    return CoverSmokePalette(c1, c2, c3)
+    val c1 = animateColorAsState(target.primary, tween(950), label = "smokePrimary")
+    val c2 = animateColorAsState(target.secondary, tween(950), label = "smokeSecondary")
+    val c3 = animateColorAsState(target.highlight, tween(950), label = "smokeHighlight")
+    return remember(c1, c2, c3) { AnimatedSmokePalette(c1, c2, c3) }
 }
 
 private fun extractSmokePaletteFromBitmap(source: Bitmap): CoverSmokePalette {
@@ -1803,17 +1834,17 @@ half4 main(float2 fragCoord) {
 
     // Denser active smoke plume curling up from the current playhead tip
     float headAngle = 3.14159265 * (1.0 - iProgress);
-    float2 headPos = iPivot + float2(cos(headAngle), -sin(headAngle)) * (iDialRadius + 4.0);
+    float2 headPos = iPivot + float2(cos(headAngle), -sin(headAngle)) * (iDialRadius + 2.0);
     float2 headDelta = fragCoord - headPos;
     float headDist = length(float2(headDelta.x * 1.10, (headDelta.y + scale * 0.24) * 0.68)) / scale;
     float headPlume = exp(-headDist * headDist * 5.8) * smoothstep(0.0, 0.035, iProgress);
 
     // Smooth vertical/radial dissipation toward the top of the player
     float radialFade = exp(-rNorm * 1.32) * (1.0 - smoothstep(0.80, 1.08, rNorm));
-    float edgeFeather = smoothstep(0.0, 3.5, outDist);
+    float edgeFeather = smoothstep(0.0, 2.0, outDist);
 
     // Luminous rim scattering hugging strictly outside the played edge of the dial
-    float rimScatter = exp(-outDist / max(scale * 0.06, 14.0)) * (1.0 - smoothstep(iProgress - 0.01, iProgress + 0.035, arcT));
+    float rimScatter = exp(-outDist / max(scale * 0.06, 6.0)) * (1.0 - smoothstep(iProgress - 0.01, iProgress + 0.035, arcT));
 
     float smokeBody = (playedMask * radialFade * 0.96 + headPlume * 0.58) * (0.26 + 1.02 * density);
     float totalAlpha = clamp((smokeBody * 0.72 + rimScatter * 0.46 * (0.60 + 0.40 * f)) * edgeFeather, 0.0, 0.88);
@@ -1857,19 +1888,23 @@ private fun DialSmokeBackdrop(
     durationMs: Long,
     dialRadius: Dp,
     dialPivotY: Dp,
-    palette: CoverSmokePalette,
+    palette: AnimatedSmokePalette,
     running: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val reduce = LocalReduceMotion.current
     var clock by remember { mutableFloatStateOf(0f) }
     val dialMask = remember { Path() }
+    val smokeLayer = rememberGraphicsLayer()
     val smokeShader = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching { RuntimeShader(VOLUMETRIC_SMOKE_AGSL) }.getOrNull()
         } else {
             null
         }
+    }
+    val smokeBrush = remember(smokeShader) {
+        smokeShader?.let { ShaderBrush(it) }
     }
 
     LaunchedEffect(running, reduce) {
@@ -1889,33 +1924,56 @@ private fun DialSmokeBackdrop(
         val frac = (position.value.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
         if (frac <= 0.002f) return@Canvas
 
-        val pivot = Offset(size.width / 2f, dialPivotY.toPx())
+        val fullW = size.width
+        val fullH = size.height
+        val pivot = Offset(fullW / 2f, dialPivotY.toPx())
         val safeRadius = dialRadius.toPx().coerceAtLeast(20f) + 2.dp.toPx()
+        val p1 = palette.primary
+        val p2 = palette.secondary
+        val p3 = palette.highlight
 
-        // Hard geometric cutout guaranteeing ZERO pixels enter the dial circle or below its baseline
-        dialMask.reset()
-        dialMask.addOval(
-            Rect(
-                left = pivot.x - safeRadius,
-                top = pivot.y - safeRadius,
-                right = pivot.x + safeRadius,
-                bottom = pivot.y + safeRadius,
-            ),
-        )
-        dialMask.addRect(Rect(0f, pivot.y, size.width, size.height))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && smokeShader != null && smokeBrush != null) {
+            // Render volumetric smoke into a 0.42x offscreen GPU texture (~5.7x fewer shader pixels),
+            // then hardware-bilinear upscale to full screen for locked 120Hz frame pacing.
+            val renderScale = 0.42f
+            val lowW = (fullW * renderScale).roundToInt().coerceAtLeast(1)
+            val lowH = (fullH * renderScale).roundToInt().coerceAtLeast(1)
+            val sx = lowW.toFloat() / fullW
+            val sy = lowH.toFloat() / fullH
 
-        clipPath(path = dialMask, clipOp = ClipOp.Difference) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && smokeShader != null) {
-                smokeShader.setFloatUniform("iResolution", size.width, size.height)
+            smokeLayer.compositingStrategy = androidx.compose.ui.graphics.layer.CompositingStrategy.Offscreen
+            smokeLayer.record(size = androidx.compose.ui.unit.IntSize(lowW, lowH)) {
+                smokeShader.setFloatUniform("iResolution", lowW.toFloat(), lowH.toFloat())
                 smokeShader.setFloatUniform("iTime", clock)
                 smokeShader.setFloatUniform("iProgress", frac)
-                smokeShader.setFloatUniform("iPivot", pivot.x, pivot.y)
-                smokeShader.setFloatUniform("iDialRadius", safeRadius)
-                smokeShader.setFloatUniform("iColor1", palette.primary.red, palette.primary.green, palette.primary.blue)
-                smokeShader.setFloatUniform("iColor2", palette.secondary.red, palette.secondary.green, palette.secondary.blue)
-                smokeShader.setFloatUniform("iColor3", palette.highlight.red, palette.highlight.green, palette.highlight.blue)
-                drawRect(brush = ShaderBrush(smokeShader), size = size)
-            } else {
+                smokeShader.setFloatUniform("iPivot", pivot.x * sx, pivot.y * sy)
+                smokeShader.setFloatUniform("iDialRadius", safeRadius * sx + 1.25f)
+                smokeShader.setFloatUniform("iColor1", p1.red, p1.green, p1.blue)
+                smokeShader.setFloatUniform("iColor2", p2.red, p2.green, p2.blue)
+                smokeShader.setFloatUniform("iColor3", p3.red, p3.green, p3.blue)
+                drawRect(brush = smokeBrush, size = Size(lowW.toFloat(), lowH.toFloat()))
+            }
+            scale(
+                scaleX = fullW / lowW.toFloat(),
+                scaleY = fullH / lowH.toFloat(),
+                pivot = Offset.Zero,
+            ) {
+                drawLayer(smokeLayer)
+            }
+        } else {
+            // Hard geometric cutout guaranteeing ZERO pixels enter the dial circle or below its baseline
+            dialMask.reset()
+            dialMask.addOval(
+                Rect(
+                    left = pivot.x - safeRadius,
+                    top = pivot.y - safeRadius,
+                    right = pivot.x + safeRadius,
+                    bottom = pivot.y + safeRadius,
+                ),
+            )
+            dialMask.addRect(Rect(0f, pivot.y, fullW, fullH))
+
+            clipPath(path = dialMask, clipOp = ClipOp.Difference) {
                 // Smooth multi-puff Canvas fallback for Android 12 and below
                 for (puff in FALLBACK_PUFFS) {
                     val reveal = ((frac - (puff.anchor - 0.10f)) / 0.18f).coerceIn(0f, 1f)
@@ -1925,15 +1983,15 @@ private fun DialSmokeBackdrop(
                     val by = pivot.y - sin(ang) * (safeRadius + 6.dp.toPx())
                     val driftX = sin(clock * puff.speed + puff.phase) * 32.dp.toPx()
                     val rise = ((clock * puff.speed * 0.25f + puff.phase) % 1f)
-                    val puffRadius = (size.height * puff.heightFactor * 0.36f).coerceAtLeast(1f)
+                    val puffRadius = (fullH * puff.heightFactor * 0.36f).coerceAtLeast(1f)
                     val center = Offset(bx + driftX, by - puffRadius * (0.45f + rise * 0.55f))
-                    val mainCol = if (puff.useSecondary) palette.secondary else palette.primary
+                    val mainCol = if (puff.useSecondary) p2 else p1
                     val peak = (0.24f * reveal * (1f - rise * 0.45f)).coerceIn(0f, 0.28f)
                     scale(scaleX = puff.widthFactor, scaleY = 1.38f, pivot = center) {
                         drawCircle(
                             brush = Brush.radialGradient(
                                 colors = listOf(
-                                    palette.highlight.copy(alpha = peak * 0.7f),
+                                    p3.copy(alpha = peak * 0.7f),
                                     mainCol.copy(alpha = peak),
                                     Color.Transparent,
                                 ),
@@ -1950,6 +2008,15 @@ private fun DialSmokeBackdrop(
     }
 }
 
+private class SmokeRimCache {
+    var p1: Color = Color.Unspecified
+    var p2: Color = Color.Unspecified
+    var p3: Color = Color.Unspecified
+    var pivot: Offset = Offset.Unspecified
+    var haloBrush: Brush? = null
+    var rimBrush: Brush? = null
+}
+
 /**
  * Soft cover-colored edge rim right on the OUTSIDE perimeter of the played dial arc.
  * Strictly clipped with [ClipOp.Difference] so zero glow enters the dial interior.
@@ -1960,92 +2027,115 @@ private fun DialOuterSmokeRim(
     durationMs: Long,
     dialRadius: Dp,
     dialPivotY: Dp,
-    palette: CoverSmokePalette,
+    palette: AnimatedSmokePalette,
     modifier: Modifier = Modifier,
 ) {
     val dialMask = remember { Path() }
+    val cache = remember { SmokeRimCache() }
 
-    Canvas(modifier) {
-        if (size.width <= 1f || size.height <= 1f) return@Canvas
-        val dur = durationMs.coerceAtLeast(1L)
-        val frac = (position.value.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-        if (frac <= 0.002f) return@Canvas
-
-        val pivot = Offset(size.width / 2f, dialPivotY.toPx())
-        val safeRadius = dialRadius.toPx().coerceAtLeast(20f) + 2.dp.toPx()
-        val sweepDeg = 180f * frac
-
-        dialMask.reset()
-        dialMask.addOval(
-            Rect(
-                left = pivot.x - safeRadius,
-                top = pivot.y - safeRadius,
-                right = pivot.x + safeRadius,
-                bottom = pivot.y + safeRadius,
-            ),
-        )
-        dialMask.addRect(Rect(0f, pivot.y, size.width, size.height))
-
-        clipPath(path = dialMask, clipOp = ClipOp.Difference) {
+    Spacer(
+        modifier.drawWithCache {
+            val w = size.width
+            val h = size.height
+            val pivot = Offset(w / 2f, dialPivotY.toPx())
+            val safeRadius = dialRadius.toPx().coerceAtLeast(20f) + 2.dp.toPx()
             val rimR = safeRadius + 3.dp.toPx()
             val topLeft = Offset(pivot.x - rimR, pivot.y - rimR)
             val arcSize = Size(rimR * 2f, rimR * 2f)
-
-            // Wide soft smoke-lit halo strictly outside the played dial arc
-            drawArc(
-                brush = Brush.sweepGradient(
-                    0.00f to palette.highlight.copy(alpha = 0.28f),
-                    0.50f to palette.secondary.copy(alpha = 0.24f),
-                    0.75f to palette.primary.copy(alpha = 0.34f),
-                    1.00f to palette.highlight.copy(alpha = 0.28f),
-                    center = pivot,
-                ),
-                startAngle = -180f,
-                sweepAngle = sweepDeg,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = 24.dp.toPx(), cap = StrokeCap.Round),
-            )
-
-            // Crisp luminous outer rim along the played dial edge
-            drawArc(
-                brush = Brush.sweepGradient(
-                    0.00f to palette.highlight.copy(alpha = 0.72f),
-                    0.50f to palette.secondary.copy(alpha = 0.58f),
-                    0.75f to palette.primary.copy(alpha = 0.74f),
-                    1.00f to palette.highlight.copy(alpha = 0.72f),
-                    center = pivot,
-                ),
-                startAngle = -180f,
-                sweepAngle = sweepDeg,
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round),
-            )
-
-            // Wispy glowing mist source right outside the active progress tip
-            val headAngle = PI.toFloat() * (1f - frac)
-            val headTip = Offset(
-                x = pivot.x + cos(headAngle) * (safeRadius + 5.dp.toPx()),
-                y = pivot.y - sin(headAngle) * (safeRadius + 5.dp.toPx()),
-            )
+            val haloStroke = Stroke(width = 24.dp.toPx(), cap = StrokeCap.Round)
+            val rimStroke = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round)
+            val tipOffset = safeRadius + 5.dp.toPx()
             val orbRadius = 26.dp.toPx().coerceAtLeast(1f)
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.75f),
-                        palette.highlight.copy(alpha = 0.45f),
-                        palette.primary.copy(alpha = 0.16f),
-                        Color.Transparent,
+
+            dialMask.reset()
+            if (w > 1f && h > 1f) {
+                dialMask.addOval(
+                    Rect(
+                        left = pivot.x - safeRadius,
+                        top = pivot.y - safeRadius,
+                        right = pivot.x + safeRadius,
+                        bottom = pivot.y + safeRadius,
                     ),
-                    center = headTip,
-                    radius = orbRadius,
-                ),
-                radius = orbRadius,
-                center = headTip,
-            )
-        }
-    }
+                )
+                dialMask.addRect(Rect(0f, pivot.y, w, h))
+            }
+
+            onDrawBehind {
+                if (w <= 1f || h <= 1f) return@onDrawBehind
+                val dur = durationMs.coerceAtLeast(1L)
+                val frac = (position.value.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                if (frac <= 0.002f) return@onDrawBehind
+
+                val p1 = palette.primary
+                val p2 = palette.secondary
+                val p3 = palette.highlight
+                if (cache.haloBrush == null || cache.p1 != p1 || cache.p2 != p2 || cache.p3 != p3 || cache.pivot != pivot) {
+                    cache.p1 = p1
+                    cache.p2 = p2
+                    cache.p3 = p3
+                    cache.pivot = pivot
+                    cache.haloBrush = Brush.sweepGradient(
+                        0.00f to p3.copy(alpha = 0.28f),
+                        0.50f to p2.copy(alpha = 0.24f),
+                        0.75f to p1.copy(alpha = 0.34f),
+                        1.00f to p3.copy(alpha = 0.28f),
+                        center = pivot,
+                    )
+                    cache.rimBrush = Brush.sweepGradient(
+                        0.00f to p3.copy(alpha = 0.72f),
+                        0.50f to p2.copy(alpha = 0.58f),
+                        0.75f to p1.copy(alpha = 0.74f),
+                        1.00f to p3.copy(alpha = 0.72f),
+                        center = pivot,
+                    )
+                }
+
+                val sweepDeg = 180f * frac
+                clipPath(path = dialMask, clipOp = ClipOp.Difference) {
+                    // Wide soft smoke-lit halo strictly outside the played dial arc
+                    drawArc(
+                        brush = cache.haloBrush!!,
+                        startAngle = -180f,
+                        sweepAngle = sweepDeg,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = haloStroke,
+                    )
+
+                    // Crisp luminous outer rim along the played dial edge
+                    drawArc(
+                        brush = cache.rimBrush!!,
+                        startAngle = -180f,
+                        sweepAngle = sweepDeg,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = rimStroke,
+                    )
+
+                    // Wispy glowing mist source right outside the active progress tip
+                    val headAngle = PI.toFloat() * (1f - frac)
+                    val headTip = Offset(
+                        x = pivot.x + cos(headAngle) * tipOffset,
+                        y = pivot.y - sin(headAngle) * tipOffset,
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.75f),
+                                p3.copy(alpha = 0.45f),
+                                p1.copy(alpha = 0.16f),
+                                Color.Transparent,
+                            ),
+                            center = headTip,
+                            radius = orbRadius,
+                        ),
+                        radius = orbRadius,
+                        center = headTip,
+                    )
+                }
+            }
+        },
+    )
 }
