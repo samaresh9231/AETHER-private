@@ -10,9 +10,20 @@ jobs:
   copy:
     runs-on: ubuntu-latest
     steps:
-      - name: Copy fork into private repo
+      - name: Checkout private repo
+        uses: actions/checkout@v4
+
+      - name: Clone public repo and copy files
         run: |
-          git clone --bare https://github.com/samaresh9231/AETHER.git temp-repo
-          cd temp-repo
-          git push --force https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/samaresh9231/AETHER-private.git --all
-          git push --force https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/samaresh9231/AETHER-private.git --tags
+          git clone --depth 1 https://github.com/samaresh9231/AETHER.git source-repo
+          rm -rf source-repo/.git source-repo/.github/workflows
+          cp -rn source-repo/. . || cp -r source-repo/* .
+          rm -rf source-repo
+
+      - name: Commit and push files to private repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Import AETHER codebase" || exit 0
+          git push
