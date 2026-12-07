@@ -1,845 +1,699 @@
-package app.aether.ui.lyrics
+package com.aether.ui.lyrics // Match your Verse.kt package
 
-import android.graphics.RenderEffect
-import android.graphics.RuntimeShader
-import android.graphics.Shader
-import android.os.Build
+import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.text.BasicText
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.State
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.withFrameNanos
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.ShaderBrush
-import androidx.compose.ui.graphics.Shadow
-import androidx.compose.ui.graphics.asComposeRenderEffect
-import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
-import app.aether.core.lyrics.LyricsLine
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.floor
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.sin
+import androidx.compose.ui.zIndex
+import kotlin.math.*
+import kotlin.random.Random
 
-/**
- * Full-screen volumetric chiaroscuro light shafts + 6-octave double domain-warped ink mist.
- */
-private const val CHIAROSCURO_STAGE_AGSL = """
-uniform float2 iResolution;
-uniform float iTime;
-uniform float iProgress;
-uniform float iBeamAngle;
-uniform float3 iPrimary;
-uniform float3 iSecondary;
-uniform float3 iHighlight;
-
-float2 rotS(float2 p) {
-    return float2(p.x * 0.80 - p.y * 0.60, p.x * 0.60 + p.y * 0.80);
-}
-
-float hashS(float2 p) {
-    float3 p3 = fract(float3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.x + p3.y) * p3.z);
-}
-
-float noiseS(float2 p) {
-    float2 i = floor(p);
-    float2 f = fract(p);
-    float2 u = f * f * (3.0 - 2.0 * f);
-    return mix(
-        mix(hashS(i), hashS(i + float2(1.0, 0.0)), u.x),
-        mix(hashS(i + float2(0.0, 1.0)), hashS(i + float2(1.0, 1.0)), u.x),
-        u.y
-    );
-}
-
-float fbm6(float2 p) {
-    float v = 0.0;
-    float a = 0.52;
-    for (int i = 0; i < 6; i++) {
-        v += a * noiseS(p);
-        p = rotS(p) * 2.05 + float2(14.7, 29.3);
-        a *= 0.49;
-    }
-    return v;
-}
-
-half4 main(float2 fragCoord) {
-    float2 res = max(iResolution, float2(1.0));
-    float2 centered = (fragCoord - res * 0.5) / max(min(res.x, res.y), 1.0);
-
-    // Double domain-warped fBM dark smoke billowing upward
-    float2 flow = float2(centered.x * 2.15, centered.y * 2.45 + iTime * 0.14);
-    float2 q = float2(
-        fbm6(flow),
-        fbm6(flow + float2(5.2, 1.3))
-    );
-    float2 r = float2(
-        fbm6(flow + 2.55 * q + float2(1.7, 9.2) + float2(0.08, 0.13) * iTime),
-        fbm6(flow + 2.55 * q + float2(8.3, 2.8) + float2(-0.07, 0.11) * iTime)
-    );
-    float smoke = fbm6(flow + 2.75 * r);
-
-    // Three volumetric diagonal cathedral light shafts sweeping with the active line
-    float sweep = mix(-0.34, 0.34, clamp(iProgress, 0.0, 1.0));
-    float ca = cos(iBeamAngle);
-    float sa = sin(iBeamAngle);
-    float2 beamSpace = float2(
-        (centered.x - sweep) * ca - centered.y * sa,
-        (centered.x - sweep) * sa + centered.y * ca
-    );
-
-    float rayMain = exp(-beamSpace.x * beamSpace.x * 11.0);
-    float rayLeft = exp(-pow(beamSpace.x + 0.24 + sin(iTime * 0.42) * 0.05, 2.0) * 24.0) * 0.55;
-    float rayRight = exp(-pow(beamSpace.x - 0.22 + cos(iTime * 0.37) * 0.05, 2.0) * 22.0) * 0.48;
-    float godRays = (rayMain + rayLeft + rayRight) * (0.42 + 0.95 * smoke);
-
-    // Chiaroscuro focus pool around center stage + deep painterly vignette
-    float focusPool = exp(-dot(centered * float2(0.85, 1.35), centered * float2(0.85, 1.35)) * 2.4);
-    float vignette = 1.0 - smoothstep(0.32, 1.08, length(centered * float2(0.92, 0.72)));
-
-    // 35mm darkroom micro-grain
-    float grain = (hashS(fragCoord + fract(iTime) * 197.0) - 0.5) * 0.035;
-
-    float intensity = clamp((godRays * 0.48 + smoke * focusPool * 0.28) * vignette, 0.0, 0.82);
-    float3 baseCol = mix(iSecondary * 0.72, iPrimary, clamp(q.y * 1.15 + smoke * 0.35, 0.0, 1.0));
-    float3 beamCol = mix(baseCol, iHighlight, clamp(rayMain * 0.78 + r.x * 0.42, 0.0, 1.0));
-    float3 rgb = clamp(beamCol + grain, 0.0, 1.0);
-
-    return half4(rgb * intensity, intensity);
-}
-"""
-
-/**
- * Active-line AGSL glyph shader applied via RenderEffect.createRuntimeShaderEffect:
- * - Directional 3D bevel rim-lighting computed from alpha gradients
- * - Prismatic RGB chromatic dispersion at the sweeping light-beam edge
- * - 12-tap dual-ring volumetric bloom + 5-octave domain-warped smoke peeling off the letters
- */
-private const val CHIAROSCURO_GLYPH_AGSL = """
-uniform shader iContent;
-uniform float2 iResolution;
-uniform float iTime;
-uniform float iLineProgress;
-uniform float iBeamAngle;
-uniform float3 iPrimary;
-uniform float3 iSecondary;
-uniform float3 iHighlight;
-
-float2 rotG(float2 p) {
-    return float2(p.x * 0.80 - p.y * 0.60, p.x * 0.60 + p.y * 0.80);
-}
-
-float hashG(float2 p) {
-    float3 p3 = fract(float3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.x + p3.y) * p3.z);
-}
-
-float noiseG(float2 p) {
-    float2 i = floor(p);
-    float2 f = fract(p);
-    float2 u = f * f * (3.0 - 2.0 * f);
-    return mix(
-        mix(hashG(i), hashG(i + float2(1.0, 0.0)), u.x),
-        mix(hashG(i + float2(0.0, 1.0)), hashG(i + float2(1.0, 1.0)), u.x),
-        u.y
-    );
-}
-
-float fbm5(float2 p) {
-    float v = 0.0;
-    float a = 0.50;
-    for (int i = 0; i < 5; i++) {
-        v += a * noiseG(p);
-        p = rotG(p) * 2.09 + float2(9.3, 17.1);
-        a *= 0.50;
-    }
-    return v;
-}
-
-half4 main(float2 fragCoord) {
-    float2 res = max(iResolution, float2(1.0));
-    float2 uv = fragCoord / res;
-
-    // Sweeping chiaroscuro beam moving left-to-right across the vocal line
-    float beamCenter = mix(-0.18, 1.18, clamp(iLineProgress, 0.0, 1.0));
-    float beamDelta = uv.x - beamCenter;
-    float beamEdge = exp(-beamDelta * beamDelta * 26.0);
-    float litSweep = smoothstep(beamCenter + 0.16, beamCenter - 0.14, uv.x);
-
-    // Chromatic prism refraction right at the moving light crest
-    float prismPx = (1.6 + beamEdge * 5.2);
-    float2 lightDir = normalize(float2(cos(iBeamAngle), sin(iBeamAngle)));
-
-    float aCore = clamp(iContent.eval(fragCoord).a, 0.0, 1.0);
-    float aR = clamp(iContent.eval(fragCoord + lightDir * prismPx).a, 0.0, 1.0);
-    float aB = clamp(iContent.eval(fragCoord - lightDir * prismPx).a, 0.0, 1.0);
-
-    // Bevel normal approximation from neighboring glyph alpha
-    float stepPx = max(min(res.x, res.y) * 0.012, 1.8);
-    float aLitSide = clamp(iContent.eval(fragCoord + lightDir * stepPx).a, 0.0, 1.0);
-    float aDarkSide = clamp(iContent.eval(fragCoord - lightDir * stepPx * 1.4).a, 0.0, 1.0);
-    float bevelRim = clamp(aCore * (1.0 - aLitSide * 0.72) + aDarkSide * 0.25, 0.0, 1.0);
-
-    // 12-tap dual-ring radial volumetric glow + upward-rising ink-smoke sampling
-    float bloom = 0.0;
-    float upwardTrail = 0.0;
-    for (int i = 0; i < 12; i++) {
-        float ang = float(i) * 0.52359877;
-        float2 dir = float2(cos(ang), sin(ang));
-        bloom += clamp(iContent.eval(fragCoord + dir * (stepPx * 2.8)).a, 0.0, 1.0) * 0.055;
-        bloom += clamp(iContent.eval(fragCoord + dir * (stepPx * 6.2)).a, 0.0, 1.0) * 0.028;
-    }
-
-    // Domain-warped fBM turbulence pulling glowing ink wisps upward off the tops of letters
-    float2 smokeUv = float2(uv.x * 4.2, uv.y * 5.5 + iTime * 0.42);
-    float2 q = float2(fbm5(smokeUv), fbm5(smokeUv + float2(4.1, 7.9)));
-    float wisps = fbm5(smokeUv * 1.65 + 2.35 * q + float2(0.0, iTime * 0.26));
-
-    float2 riseOffset = float2((q.x - 0.5) * stepPx * 14.0, stepPx * (4.0 + q.y * 16.0));
-    upwardTrail += clamp(iContent.eval(fragCoord + riseOffset).a, 0.0, 1.0) * 0.65;
-    upwardTrail += clamp(iContent.eval(fragCoord + riseOffset * 1.75).a, 0.0, 1.0) * 0.35;
-
-    float risingSmoke = clamp(upwardTrail * (1.0 - aCore * 0.82) * (0.30 + 1.35 * wisps), 0.0, 0.95);
-    float chiaroscuro = clamp(0.18 + litSweep * 0.82 + beamEdge * 0.65, 0.0, 1.45);
-
-    // Wet-obsidian ink base sculpted into molten cover-tinted highlights
-    float3 shadowInk = iSecondary * 0.34;
-    float3 midInk = mix(iSecondary, iPrimary, clamp(wisps * 0.95 + litSweep * 0.45, 0.0, 1.0));
-    float3 hotEdge = mix(iPrimary, iHighlight, clamp(bevelRim * 0.85 + beamEdge * 0.65, 0.0, 1.0));
-    float3 prismCol = float3(aR, aCore, aB) * mix(iPrimary, iHighlight, 0.55);
-
-    float3 glyphRgb = mix(shadowInk, midInk, clamp(chiaroscuro * 0.85, 0.0, 1.0));
-    glyphRgb = mix(glyphRgb, hotEdge, clamp(bevelRim * chiaroscuro * 0.92, 0.0, 1.0));
-    glyphRgb = mix(glyphRgb, float3(1.0), clamp(bevelRim * beamEdge * 0.88 + aCore * litSweep * 0.42, 0.0, 0.92));
-    glyphRgb += prismCol * beamEdge * 0.42;
-
-    float3 wispRgb = mix(iSecondary, iHighlight, clamp(wisps * 0.72 + beamEdge * 0.48, 0.0, 1.0));
-    float3 bloomRgb = mix(iPrimary, iHighlight, clamp(0.40 + beamEdge * 0.60, 0.0, 1.0));
-
-    float glyphAlpha = aCore * clamp(0.32 + chiaroscuro * 0.72, 0.0, 1.0);
-    float smokeAlpha = risingSmoke * (0.42 + 0.48 * chiaroscuro);
-    float bloomAlpha = clamp(bloom * (0.45 + 0.85 * chiaroscuro), 0.0, 0.85);
-    float totalAlpha = clamp(max(glyphAlpha, max(smokeAlpha, bloomAlpha)), 0.0, 1.0);
-
-    float3 finalRgb =
-        glyphRgb * glyphAlpha +
-        wispRgb * smokeAlpha * (1.0 - glyphAlpha * 0.65) +
-        bloomRgb * bloomAlpha * (1.0 - glyphAlpha * 0.55);
-
-    if (totalAlpha <= 0.0005) {
-        return half4(0.0);
-    }
-    return half4(clamp(finalRgb, 0.0, totalAlpha), totalAlpha);
-}
-"""
-
-private data class MoteSpec(
-    val xSeed: Float,
-    val ySeed: Float,
-    val speed: Float,
-    val radiusDp: Float,
-    val driftAmp: Float,
-    val phase: Float,
-    val depth: Float,
-    val warm: Boolean,
-)
-
-private data class ChiaroscuroLineItem(
-    val primaryText: String,
-    val secondaryText: String?,
+data class VerseLine(
     val timeMs: Long,
-    val alignEnd: Boolean,
+    val text: String,
+    val tag: String = ""
+)
+
+private data class StardustParticle(
+    val orbitRadiusX: Float,
+    val orbitRadiusY: Float,
+    val phase: Float,
+    val speed: Float,
+    val size: Float,
+    val band: Int, // 0 = behind active card, 1 = foreground ribbon
+    val driftOffset: Float
 )
 
 /**
- * Entry point called by [LyricsStage] in `Constellations.kt`.
- * Renders AETHER's synced lines through the heavy Chiaroscuro Ink & Light stage.
+ * Fixed 3D resting place ("home slot") for each parked lyric card around Spider-Man.
+ */
+private data class OrbitalSlot(
+    val xFrac: Float,
+    val yFrac: Float,
+    val rotY: Float,
+    val rotX: Float,
+    val rotZ: Float,
+    val restScale: Float,
+    val restBlurDp: Float
+)
+
+private val ORBITAL_SLOTS = listOf(
+    OrbitalSlot(xFrac = -0.26f, yFrac = -0.31f, rotY = 20f, rotX = -9f, rotZ = -5.5f, restScale = 0.70f, restBlurDp = 6.0f), // Top-Left
+    OrbitalSlot(xFrac = 0.27f, yFrac = -0.04f, rotY = -20f, rotX = -2f, rotZ = 4.5f, restScale = 0.73f, restBlurDp = 5.0f),  // Mid-Right
+    OrbitalSlot(xFrac = -0.25f, yFrac = 0.26f, rotY = 18f, rotX = 9f, rotZ = -4.5f, restScale = 0.69f, restBlurDp = 6.5f),   // Bottom-Left
+    OrbitalSlot(xFrac = 0.26f, yFrac = -0.30f, rotY = -19f, rotX = -10f, rotZ = 5.5f, restScale = 0.70f, restBlurDp = 6.0f), // Top-Right
+    OrbitalSlot(xFrac = -0.27f, yFrac = -0.02f, rotY = 21f, rotX = 2f, rotZ = -4.5f, restScale = 0.73f, restBlurDp = 5.0f),  // Mid-Left
+    OrbitalSlot(xFrac = 0.25f, yFrac = 0.27f, rotY = -18f, rotX = 10f, rotZ = 4.5f, restScale = 0.69f, restBlurDp = 6.5f)    // Bottom-Right
+)
+
+private fun lerpF(start: Float, stop: Float, fraction: Float): Float =
+    start + (stop - start) * fraction
+
+/**
+ * Lock-free target holder so raw sensor events never trigger Compose recompositions.
+ */
+private class SpatialTiltTarget {
+    @Volatile var x: Float = 0f
+    @Volatile var y: Float = 0f
+}
+
+/**
+ * Apple iOS Spatial Wallpaper-style tilt tracker:
+ * - Uses TYPE_GAME_ROTATION_VECTOR (gyro + accelerometer fusion, zero compass drift).
+ * - Projects initial screen normal onto current device axes (zero gimbal lock).
+ * - Gently auto-recenters when you change posture (sitting, lying down, etc.).
+ * - Falls back cleanly to accelerometer, or stays at 0f on sensorless devices.
  */
 @Composable
-internal fun Verse(
-    lines: List<LyricsLine>,
-    glosses: List<String?>,
-    positionNow: () -> Long,
-    playing: Boolean,
-    onSeek: (Long) -> Unit,
-    modifier: Modifier = Modifier,
-    onFollowing: (Boolean) -> Unit = {},
-    latinFirst: Boolean = false,
-) {
-    val shaped = remember(lines) { VLine.of(lines) }
-    if (shaped.isEmpty()) {
-        Box(modifier.fillMaxSize().background(Color.Black))
-        return
-    }
+private fun rememberSpatialTiltTarget(enabled: Boolean): SpatialTiltTarget {
+    val context = LocalContext.current
+    val target = remember { SpatialTiltTarget() }
 
-    LaunchedEffect(Unit) { onFollowing(true) }
+    DisposableEffect(context, enabled) {
+        if (!enabled) {
+            target.x = 0f
+            target.y = 0f
+            return@DisposableEffect onDispose {}
+        }
 
-    val clockState = remember { mutableFloatStateOf(0f) }
-    val posState = remember { mutableLongStateOf(positionNow()) }
+        val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        if (sensorManager == null) {
+            return@DisposableEffect onDispose {}
+        }
 
-    LaunchedEffect(playing) {
-        var last = withFrameNanos { it }
-        while (true) {
-            val now = withFrameNanos { it }
-            val dt = ((now - last) / 1_000_000_000f).coerceIn(0f, 0.05f)
-            last = now
-            clockState.floatValue += if (playing) dt else dt * 0.25f
-            posState.longValue = positionNow()
+        val sensor = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+            ?: sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+            ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+
+        if (sensor == null) {
+            return@DisposableEffect onDispose {}
+        }
+
+        val isRotationVector = sensor.type == Sensor.TYPE_GAME_ROTATION_VECTOR ||
+            sensor.type == Sensor.TYPE_ROTATION_VECTOR
+
+        val rotMatrix = FloatArray(9)
+        var initialized = false
+        var refX = 0f
+        var refY = 0f
+        var refZ = 1f
+        var accelBaseX = 0f
+        var accelBaseY = 0f
+
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                if (isRotationVector) {
+                    SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
+                    if (!initialized) {
+                        refX = rotMatrix[2]
+                        refY = rotMatrix[5]
+                        refZ = rotMatrix[8]
+                        initialized = true
+                        return
+                    }
+
+                    val dx = -(refX * rotMatrix[0] + refY * rotMatrix[3] + refZ * rotMatrix[6])
+                    val dy = -(refX * rotMatrix[1] + refY * rotMatrix[4] + refZ * rotMatrix[7])
+
+                    val recenter = 0.0055f
+                    refX += (rotMatrix[2] - refX) * recenter
+                    refY += (rotMatrix[5] - refY) * recenter
+                    refZ += (rotMatrix[8] - refZ) * recenter
+                    val norm = sqrt(refX * refX + refY * refY + refZ * refZ).coerceAtLeast(1e-5f)
+                    refX /= norm
+                    refY /= norm
+                    refZ /= norm
+
+                    target.x = (dx * 2.15f).coerceIn(-1f, 1f)
+                    target.y = (dy * 2.15f).coerceIn(-1f, 1f)
+                } else {
+                    val gx = event.values.getOrNull(0) ?: 0f
+                    val gy = event.values.getOrNull(1) ?: 0f
+                    val gz = event.values.getOrNull(2) ?: 9.81f
+                    val mag = sqrt(gx * gx + gy * gy + gz * gz).coerceAtLeast(1e-5f)
+                    val nx = -gx / mag
+                    val ny = gy / mag
+
+                    if (!initialized) {
+                        accelBaseX = nx
+                        accelBaseY = ny
+                        initialized = true
+                        return
+                    }
+
+                    accelBaseX += (nx - accelBaseX) * 0.01f
+                    accelBaseY += (ny - accelBaseY) * 0.01f
+
+                    target.x = ((nx - accelBaseX) * 2.2f).coerceIn(-1f, 1f)
+                    target.y = ((ny - accelBaseY) * 2.2f).coerceIn(-1f, 1f)
+                }
+            }
+
+            override fun onAccuracyChanged(s: Sensor?, accuracy: Int) = Unit
+        }
+
+        runCatching {
+            sensorManager.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_GAME)
+        }
+
+        onDispose {
+            runCatching { sensorManager.unregisterListener(listener) }
         }
     }
 
-    val posMs = posState.longValue
-    var activeIndex = 0
-    for (i in shaped.indices) {
-        if (shaped[i].timeMs <= posMs) activeIndex = i else break
+    return target
+}
+
+/**
+ * Spatial Stardust Verse Style — GPU-heavy 3D orbital frosted glass lyrics
+ * with Apple Spatial Wallpaper-style parallax and fly-to-screen card focus.
+ */
+@Composable
+fun SpatialStardustVerse(
+    lyrics: List<VerseLine>,
+    activeIndex: Int,
+    trackProgress: Float, // 0f..1f
+    backgroundPainter: Painter,
+    cardThumbPainter: Painter = backgroundPainter,
+    onLineClick: (Int) -> Unit = {},
+    modifier: Modifier = Modifier,
+    enableParallax: Boolean = true,
+    parallaxStrength: Float = 1f
+) {
+    val density = LocalDensity.current.density
+    val tiltTarget = rememberSpatialTiltTarget(enabled = enableParallax)
+
+    var timeSec by remember { mutableFloatStateOf(0f) }
+    var smoothTiltX by remember { mutableFloatStateOf(0f) }
+    var smoothTiltY by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(Unit) {
+        var lastNanos = 0L
+        while (true) {
+            withFrameNanos { frameNanos ->
+                if (lastNanos != 0L) {
+                    val dt = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    timeSec += dt
+                    val follow = 1f - exp(-dt * 9.5f)
+                    smoothTiltX += (tiltTarget.x - smoothTiltX) * follow
+                    smoothTiltY += (tiltTarget.y - smoothTiltY) * follow
+                }
+                lastNanos = frameNanos
+            }
+        }
     }
 
-    val activeLine = shaped[activeIndex]
-    val nextStartMs = shaped.getOrNull(activeIndex + 1)?.timeMs
-    val rawProgress = computeLineProgress(activeLine, nextStartMs, posMs)
+    val px = smoothTiltX * parallaxStrength
+    val py = smoothTiltY * parallaxStrength
 
-    val items = remember(shaped, glosses, latinFirst) {
-        shaped.map { vLine ->
-            val gloss = glosses.getOrNull(vLine.origin)?.takeIf { it.isNotBlank() }
-            val main = if (latinFirst && gloss != null) gloss else vLine.text
-            val sub = if (latinFirst && gloss != null) {
-                vLine.text.takeIf { it != gloss }
-            } else {
-                gloss?.takeIf { it != vLine.text }
-            }
-            ChiaroscuroLineItem(
-                primaryText = main,
-                secondaryText = sub,
-                timeMs = vLine.timeMs,
-                alignEnd = vLine.alignEnd,
+    val particles = remember {
+        val rng = Random(42)
+        List(220) { i ->
+            StardustParticle(
+                orbitRadiusX = rng.nextFloat() * 0.42f + 0.08f,
+                orbitRadiusY = rng.nextFloat() * 0.38f + 0.10f,
+                phase = rng.nextFloat() * (2f * PI.toFloat()),
+                speed = (rng.nextFloat() * 0.65f + 0.25f) * if (i % 2 == 0) 1f else -1f,
+                size = rng.nextFloat() * 3.8f + 1.2f,
+                band = if (i % 3 == 0) 1 else 0,
+                driftOffset = rng.nextFloat() * 100f
             )
         }
     }
-
-    ChiaroscuroInkStage(
-        items = items,
-        activeIndex = activeIndex,
-        lineProgress = rawProgress,
-        clockState = clockState,
-        onSeek = onSeek,
-        modifier = modifier,
-    )
-}
-
-private fun computeLineProgress(line: VLine, nextLineMs: Long?, posMs: Long): Float {
-    if (line.words.isNotEmpty()) {
-        var totalChars = 0f
-        var sungChars = 0f
-        for (word in line.words) {
-            val len = word.text.length.coerceAtLeast(1).toFloat()
-            totalChars += len
-            sungChars += word.charsSungAt(posMs).coerceIn(0f, len)
-        }
-        if (totalChars > 0f) return (sungChars / totalChars).coerceIn(0f, 1f)
-    }
-    val start = line.timeMs
-    val end = line.sungUntilMs
-        ?: nextLineMs?.takeIf { it > start }
-        ?: (start + 4000L)
-    val span = (end - start).coerceAtLeast(350L)
-    return ((posMs - start).toFloat() / span.toFloat()).coerceIn(0f, 1f)
-}
-
-/**
- * Spatial Chiaroscuro Ink & Light lyrics stage.
- */
-@Composable
-private fun ChiaroscuroInkStage(
-    items: List<ChiaroscuroLineItem>,
-    activeIndex: Int,
-    lineProgress: Float,
-    clockState: State<Float>,
-    onSeek: (Long) -> Unit,
-    primaryColor: Color = Color(0xFFD9383A),
-    secondaryColor: Color = Color(0xFF2855D6),
-    highlightColor: Color = Color(0xFFFFE1A8),
-    modifier: Modifier = Modifier,
-) {
-    if (items.isEmpty()) return
-
-    val clampedIndex = activeIndex.coerceIn(0, items.lastIndex)
-    val smoothProgress by animateFloatAsState(
-        targetValue = lineProgress.coerceIn(0f, 1f),
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.92f),
-        label = "chiaroscuroProgress",
-    )
-
-    val stageShader = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            runCatching { RuntimeShader(CHIAROSCURO_STAGE_AGSL) }.getOrNull()
-        } else {
-            null
-        }
-    }
-    val stageBrush = remember(stageShader) { stageShader?.let { ShaderBrush(it) } }
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black),
+            .background(Color(0xFF0A0A0D))
+            .clip(RectangleShape)
     ) {
-        // Layer 1A: Full-screen volumetric god-rays & double-warped ink fog (Android 13+ AGSL)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && stageShader != null && stageBrush != null) {
-            Canvas(Modifier.fillMaxSize()) {
-                if (size.width <= 1f || size.height <= 1f) return@Canvas
-                val t = clockState.value
-                val beamAngle = -0.44f + sin(t * 0.36f) * 0.12f
-                stageShader.setFloatUniform("iResolution", size.width, size.height)
-                stageShader.setFloatUniform("iTime", t)
-                stageShader.setFloatUniform("iProgress", smoothProgress)
-                stageShader.setFloatUniform("iBeamAngle", beamAngle)
-                stageShader.setFloatUniform("iPrimary", primaryColor.red, primaryColor.green, primaryColor.blue)
-                stageShader.setFloatUniform("iSecondary", secondaryColor.red, secondaryColor.green, secondaryColor.blue)
-                stageShader.setFloatUniform("iHighlight", highlightColor.red, highlightColor.green, highlightColor.blue)
-                drawRect(brush = stageBrush, size = size)
-            }
-        }
+        // PLANE 0: DEEP SPIDER-MAN BACKDROP
+        val bgScale = 1.18f + sin(timeSec * 0.55f) * 0.035f
+        val bgTiltY = sin(timeSec * 0.4f) * 2.5f + px * 7.5f
+        val bgTiltX = cos(timeSec * 0.35f) * 1.8f - py * 6.5f
 
-        // Layer 1B: Full-screen additive volumetric beam sweeps (runs on ALL Android versions)
-        ChiaroscuroVolumetricSweeps(
-            clockState = clockState,
-            progress = smoothProgress,
-            primaryColor = primaryColor,
-            secondaryColor = secondaryColor,
-            highlightColor = highlightColor,
-            modifier = Modifier.fillMaxSize(),
-        )
-
-        // Layer 2: 240 dual-halo additive atmospheric motes & embers catching the chiaroscuro beam
-        ChiaroscuroMotes(
-            clockState = clockState,
-            progress = smoothProgress,
-            primaryColor = primaryColor,
-            highlightColor = highlightColor,
-            modifier = Modifier.fillMaxSize(),
-        )
-
-        // Layer 3: 3D spatial depth lyric field
-        val windowStart = max(0, clampedIndex - 2)
-        val windowEnd = min(items.lastIndex, clampedIndex + 3)
-
-        Column(
+        Image(
+            painter = backgroundPainter,
+            contentDescription = "Verse Backdrop",
+            contentScale = ContentScale.Crop,
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            for (idx in windowStart..windowEnd) {
-                val item = items[idx]
-                val delta = idx - clampedIndex
-                val isActive = delta == 0
-                ChiaroscuroLyricLine(
-                    item = item,
-                    distanceFromActive = delta,
-                    lineProgress = if (isActive) smoothProgress else if (delta < 0) 1f else 0f,
-                    clockState = clockState,
-                    primaryColor = primaryColor,
-                    secondaryColor = secondaryColor,
-                    highlightColor = highlightColor,
-                    onClick = { onSeek(item.timeMs) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ChiaroscuroVolumetricSweeps(
-    clockState: State<Float>,
-    progress: Float,
-    primaryColor: Color,
-    secondaryColor: Color,
-    highlightColor: Color,
-    modifier: Modifier = Modifier,
-) {
-    Canvas(modifier) {
-        if (size.width <= 1f || size.height <= 1f) return@Canvas
-        val t = clockState.value
-        val beamX = size.width * (0.18f + progress * 0.64f)
-        val center = Offset(beamX, size.height * 0.48f)
-
-        // Stacked rotating additive cathedral light shafts
-        for (i in 0 until 3) {
-            val angleDeg = -22f + i * 11f + sin(t * (0.42f + i * 0.17f) + i) * 7f
-            val shaftCol = when (i) {
-                0 -> highlightColor.copy(alpha = 0.16f)
-                1 -> primaryColor.copy(alpha = 0.15f)
-                else -> secondaryColor.copy(alpha = 0.18f)
-            }
-            rotate(degrees = angleDeg, pivot = center) {
-                drawRect(
-                    brush = Brush.horizontalGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            shaftCol,
-                            Color.Transparent,
-                        ),
-                        startX = beamX - size.width * (0.34f - i * 0.06f),
-                        endX = beamX + size.width * (0.34f - i * 0.06f),
-                    ),
-                    blendMode = BlendMode.Plus,
-                )
-            }
-        }
-
-        // Breathing radial focus pool behind the active line
-        val poolRadius = max(size.width, size.height) * (0.46f + sin(t * 1.1f) * 0.04f)
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(
-                    highlightColor.copy(alpha = 0.14f),
-                    primaryColor.copy(alpha = 0.11f),
-                    secondaryColor.copy(alpha = 0.06f),
-                    Color.Transparent,
-                ),
-                center = center,
-                radius = poolRadius,
-            ),
-            radius = poolRadius,
-            center = center,
-            blendMode = BlendMode.Plus,
-        )
-    }
-}
-
-@Composable
-private fun ChiaroscuroLyricLine(
-    item: ChiaroscuroLineItem,
-    distanceFromActive: Int,
-    lineProgress: Float,
-    clockState: State<Float>,
-    primaryColor: Color,
-    secondaryColor: Color,
-    highlightColor: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val isActive = distanceFromActive == 0
-    val absDist = abs(distanceFromActive).toFloat()
-
-    val targetScale = when {
-        isActive -> 1.04f
-        distanceFromActive < 0 -> (0.86f - absDist * 0.06f).coerceAtLeast(0.68f)
-        else -> (0.88f - absDist * 0.05f).coerceAtLeast(0.72f)
-    }
-    val animScale by animateFloatAsState(
-        targetValue = targetScale,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessLow),
-        label = "lineScale",
-    )
-
-    val targetAlpha = when {
-        isActive -> 1.0f
-        distanceFromActive < 0 -> (0.32f / absDist).coerceIn(0.06f, 0.32f)
-        else -> (0.26f / absDist).coerceIn(0.06f, 0.26f)
-    }
-    val animAlpha by animateFloatAsState(
-        targetValue = targetAlpha,
-        animationSpec = spring(stiffness = Spring.StiffnessLow),
-        label = "lineAlpha",
-    )
-
-    val targetTiltX = when {
-        isActive -> 0f
-        distanceFromActive < 0 -> -16f * min(absDist, 2f)
-        else -> 12f * min(absDist, 2f)
-    }
-    val animTiltX by animateFloatAsState(
-        targetValue = targetTiltX,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessLow),
-        label = "lineTilt",
-    )
-
-    val inkShader = remember(isActive) {
-        if (isActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            runCatching { RuntimeShader(CHIAROSCURO_GLYPH_AGSL) }.getOrNull()
-        } else {
-            null
-        }
-    }
-
-    val align = if (item.alignEnd && !isActive) TextAlign.End else TextAlign.Center
-
-    val textStyle = remember(isActive, highlightColor, align) {
-        if (isActive) {
-            TextStyle(
-                fontFamily = FontFamily.Serif,
-                fontWeight = FontWeight.Bold,
-                fontStyle = FontStyle.Normal,
-                fontSize = 30.sp,
-                lineHeight = 38.sp,
-                letterSpacing = 0.02.em,
-                textAlign = TextAlign.Center,
-                color = Color.White,
-                shadow = Shadow(
-                    color = highlightColor.copy(alpha = 0.65f),
-                    offset = Offset(0f, 0f),
-                    blurRadius = 26f,
-                ),
-            )
-        } else {
-            TextStyle(
-                fontFamily = FontFamily.SansSerif,
-                fontWeight = FontWeight.Medium,
-                fontSize = 18.sp,
-                lineHeight = 25.sp,
-                letterSpacing = 0.03.em,
-                textAlign = align,
-                color = Color(0xFFB4B4BE),
-            )
-        }
-    }
-
-    val subStyle = remember(isActive) {
-        TextStyle(
-            fontFamily = FontFamily.SansSerif,
-            fontWeight = FontWeight.Normal,
-            fontSize = if (isActive) 13.sp else 11.sp,
-            lineHeight = if (isActive) 18.sp else 15.sp,
-            letterSpacing = 0.04.em,
-            textAlign = TextAlign.Center,
-            color = if (isActive) Color(0xFFD8D8E4).copy(alpha = 0.78f) else Color(0xFF9090A0).copy(alpha = 0.55f),
-        )
-    }
-
-    val interactionSource = remember { MutableInteractionSource() }
-
-    Box(
-        modifier = modifier
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = onClick,
-            )
-            .graphicsLayer {
-                val t = clockState.value
-                val breathe = if (isActive) sin(t * 2.1f) * 0.018f + sin(lineProgress * PI.toFloat()) * 0.03f else 0f
-                scaleX = animScale + breathe
-                scaleY = animScale + breathe
-                rotationX = animTiltX
-                cameraDistance = 14f * density
-                translationY = if (isActive) {
-                    sin(t * 1.4f) * 3.5f * density
-                } else {
-                    distanceFromActive * 4f * density + sin(t * 0.85f + distanceFromActive) * 2.5f * density
+                .graphicsLayer {
+                    scaleX = bgScale
+                    scaleY = bgScale
+                    translationX = -px * 22f * density
+                    translationY = -py * 18f * density
+                    rotationY = bgTiltY
+                    rotationX = bgTiltX
+                    cameraDistance = 14f * density
                 }
-                alpha = animAlpha
-                clip = false
-                compositingStrategy = CompositingStrategy.Offscreen
+        )
 
-                if (isActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && inkShader != null && size.width > 1f && size.height > 1f) {
-                    val beamAngle = -0.44f + sin(t * 0.36f) * 0.12f
-                    inkShader.setFloatUniform("iResolution", size.width, size.height)
-                    inkShader.setFloatUniform("iTime", t)
-                    inkShader.setFloatUniform("iLineProgress", lineProgress)
-                    inkShader.setFloatUniform("iBeamAngle", beamAngle)
-                    inkShader.setFloatUniform("iPrimary", primaryColor.red, primaryColor.green, primaryColor.blue)
-                    inkShader.setFloatUniform("iSecondary", secondaryColor.red, secondaryColor.green, secondaryColor.blue)
-                    inkShader.setFloatUniform("iHighlight", highlightColor.red, highlightColor.green, highlightColor.blue)
-                    renderEffect = RenderEffect
-                        .createRuntimeShaderEffect(inkShader, "iContent")
-                        .asComposeRenderEffect()
-                } else if (!isActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    val blurPx = (absDist * 5.2f).coerceIn(1.5f, 18f)
-                    renderEffect = RenderEffect
-                        .createBlurEffect(blurPx, blurPx, Shader.TileMode.CLAMP)
-                        .asComposeRenderEffect()
-                }
-            }
-            .padding(vertical = if (isActive) 28.dp else 4.dp, horizontal = 10.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Box(
-                modifier = Modifier.fillMaxWidth(),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (isActive) {
-                    // Multi-pass offscreen chromatic & kinetic glow echo layers
-                    for (pass in 0 until 3) {
-                        val echoColor = when (pass) {
-                            0 -> primaryColor
-                            1 -> secondaryColor
-                            else -> highlightColor
-                        }
-                        BasicText(
-                            text = item.primaryText,
-                            style = textStyle.copy(
-                                color = echoColor.copy(alpha = 0.28f),
-                                shadow = Shadow(
-                                    color = echoColor.copy(alpha = 0.65f),
-                                    offset = Offset.Zero,
-                                    blurRadius = 32f + pass * 14f,
-                                ),
+        // PLANE 1A: MOODY VIGNETTE + TILT-REACTIVE VOLUMETRIC LAMP BLOOM
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                Color(0x99080A0F),
+                                Color(0x26080A0F),
+                                Color(0x88080A0F),
+                                Color(0xCC050608)
+                            )
+                        )
+                    )
+                    val pulse = 0.20f + 0.08f * sin(timeSec * 1.4f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color(0xFFFFD180).copy(alpha = pulse),
+                                Color(0xFFFF9100).copy(alpha = pulse * 0.35f),
+                                Color.Transparent
                             ),
+                            center = Offset(
+                                size.width * (0.68f - px * 0.07f),
+                                size.height * (0.14f - py * 0.05f)
+                            ),
+                            radius = size.width * 0.72f
+                        ),
+                        blendMode = BlendMode.Screen
+                    )
+                }
+        )
+
+        // PLANE 1B: MID-BACK GOLDEN STARDUST RIBBON (Behind floating cards)
+        StardustRibbonLayer(
+            particles = particles,
+            timeSec = timeSec,
+            band = 0,
+            parallaxOffsetX = -px * 12f * density,
+            parallaxOffsetY = -py * 10f * density,
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(1f)
+        )
+
+        // PLANE 2: FLOATING 3D CARDS — COME RIGHT UP NEAR THE SCREEN ON ACTIVE, RETURN TO PLACE AFTER
+        if (lyrics.isNotEmpty()) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(2f),
+                contentAlignment = Alignment.Center
+            ) {
+                val maxW = constraints.maxWidth.toFloat()
+                val maxH = constraints.maxHeight.toFloat()
+
+                val anchorIndex = activeIndex.coerceIn(0, lyrics.lastIndex)
+                val windowStart = (anchorIndex - 2).coerceAtLeast(0)
+                val windowEnd = (windowStart + 5).coerceAtMost(lyrics.lastIndex)
+
+                for (index in windowStart..windowEnd) {
+                    key(index) {
+                        val isActive = index == activeIndex
+                        val slot = ORBITAL_SLOTS[index % ORBITAL_SLOTS.size]
+
+                        // Independent spring per card:
+                        // 0f = parked in its orbital slot, 1f = surged right up near the screen glass
+                        val focusAnim = remember { Animatable(0f) }
+                        LaunchedEffect(isActive) {
+                            focusAnim.animateTo(
+                                targetValue = if (isActive) 1f else 0f,
+                                animationSpec = spring(
+                                    dampingRatio = if (isActive) 0.64f else 0.76f,
+                                    stiffness = if (isActive) 145f else 125f
+                                )
+                            )
+                        }
+
+                        val appearAlpha by animateFloatAsState(
+                            targetValue = 1f,
+                            animationSpec = spring(stiffness = Spring.StiffnessLow),
+                            label = "CardAppearAlpha"
+                        )
+
+                        val focus = focusAnim.value
+                        val focusClamped = focus.coerceIn(0f, 1f)
+
+                        // Curved 3D trajectory so incoming card sweeps forward around retreating card
+                        val flightArc = sin(focusClamped * PI.toFloat())
+                        val sideSign = if (slot.xFrac < 0f) -1f else 1f
+
+                        val idleAmp = lerpF(1f, 0.22f, focusClamped)
+                        val floatX = sin(timeSec * 1.1f + index * 1.7f) * 18f * idleAmp
+                        val floatY = cos(timeSec * 0.9f + index * 1.3f) * 14f * idleAmp
+
+                        val homeX = slot.xFrac * maxW
+                        val homeY = slot.yFrac * maxH
+
+                        val posX = lerpF(homeX, 0f, focus) + (sideSign * flightArc * 22f * density)
+                        val posY = lerpF(homeY, 0f, focus) - (flightArc * 16f * density)
+
+                        // Strong depth-weighted Apple Spatial Parallax:
+                        // parked cards stay deep (-0.18f), active card floats right behind the glass (1.35f)
+                        val depthPlane = lerpF(-0.18f, 1.35f, focusClamped)
+                        val cardParallaxX = px * 28f * density * depthPlane
+                        val cardParallaxY = py * 22f * density * depthPlane
+
+                        // Surges up to 1.26x near the screen, then shrinks back to its resting slot
+                        val scale = lerpF(slot.restScale, 1.26f, focus)
+                        val blurRadius = lerpF(slot.restBlurDp, 0f, focusClamped).coerceAtLeast(0f)
+                        val alpha = lerpF(0.64f, 1f, focusClamped) * appearAlpha
+
+                        val rotY = lerpF(slot.rotY, 0f, focus) +
+                            sin(timeSec * 0.85f + index) * lerpF(5f, 1.5f, focusClamped) +
+                            (px * lerpF(5f, 14f, focusClamped))
+                        val rotX = lerpF(slot.rotX, 0f, focus) +
+                            cos(timeSec * 0.75f + index) * lerpF(3.5f, 1.1f, focusClamped) -
+                            (py * lerpF(4f, 11f, focusClamped))
+                        val rotZ = lerpF(slot.rotZ, 0f, focus) +
+                            sin(timeSec * 0.6f + index * 2f) * lerpF(2f, 0.5f, focusClamped)
+
+                        // Active card rises cleanly above foreground stardust & retreating cards
+                        val cardZ = 2f + (focusClamped * 24f) + (if (isActive) 4f else 0f)
+
+                        FloatingGlassLyricCard(
+                            line = lyrics[index],
+                            thumbPainter = cardThumbPainter,
+                            focusAmount = focusClamped,
+                            progress = if (isActive) trackProgress else ((index * 0.19f) % 1f),
+                            shimmerPhase = timeSec * 1.4f + index * 1.1f + (px * 1.8f) + (py * 1.2f),
+                            tiltX = px,
+                            tiltY = py,
+                            onClick = { onLineClick(index) },
                             modifier = Modifier
-                                .fillMaxWidth()
+                                .zIndex(cardZ)
+                                .width(268.dp)
                                 .graphicsLayer {
-                                    val t = clockState.value
-                                    val spread = (2.2f + sin(lineProgress * PI.toFloat()) * 3.8f) * density
-                                    translationX = when (pass) {
-                                        0 -> -spread * cos(t * 1.3f)
-                                        1 -> spread * cos(t * 1.1f)
-                                        else -> 0f
-                                    }
-                                    translationY = when (pass) {
-                                        0 -> -spread * 0.45f
-                                        1 -> spread * 0.35f
-                                        else -> -spread * 0.9f
-                                    }
-                                    compositingStrategy = CompositingStrategy.Offscreen
-                                },
+                                    translationX = posX + floatX + cardParallaxX
+                                    translationY = posY + floatY + cardParallaxY
+                                    scaleX = scale
+                                    scaleY = scale
+                                    rotationX = rotX
+                                    rotationY = rotY
+                                    rotationZ = rotZ
+                                    this.alpha = alpha
+                                    // Tighter camera distance when near screen enhances 3D proximity feel
+                                    cameraDistance = lerpF(12f, 8.5f, focusClamped) * density
+                                }
+                                .then(
+                                    if (blurRadius > 0.35f) Modifier.blur(blurRadius.dp) else Modifier
+                                )
                         )
                     }
                 }
-                BasicText(
-                    text = item.primaryText,
-                    style = textStyle,
-                    modifier = Modifier.fillMaxWidth(),
+            }
+        }
+
+        // PLANE 3: FOREGROUND GOLDEN STARDUST
+        StardustRibbonLayer(
+            particles = particles,
+            timeSec = timeSec,
+            band = 1,
+            parallaxOffsetX = px * 40f * density,
+            parallaxOffsetY = py * 32f * density,
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(25f)
+        )
+    }
+}
+
+@Composable
+private fun FloatingGlassLyricCard(
+    line: VerseLine,
+    thumbPainter: Painter,
+    focusAmount: Float,
+    progress: Float,
+    shimmerPhase: Float,
+    tiltX: Float,
+    tiltY: Float,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isFocused = focusAmount > 0.5f
+    val shape = RoundedCornerShape(22.dp)
+    val glowAlpha = lerpF(0.16f, 0.65f + 0.25f * sin(shimmerPhase * 2f), focusAmount)
+
+    val shimmerAngle = shimmerPhase % (2f * PI.toFloat())
+    val borderBrush = Brush.linearGradient(
+        colors = listOf(
+            Color(0xFFFFE0A3).copy(alpha = lerpF(0.32f, 0.98f, focusAmount)),
+            Color.White.copy(alpha = 0.14f),
+            Color(0xFFFFB74D).copy(alpha = lerpF(0.24f, 0.86f, focusAmount)),
+            Color.White.copy(alpha = 0.08f)
+        ),
+        start = Offset(cos(shimmerAngle) * 300f, sin(shimmerAngle) * 300f),
+        end = Offset(-cos(shimmerAngle) * 300f + 400f, -sin(shimmerAngle) * 300f + 220f)
+    )
+
+    Box(
+        modifier = modifier
+            .drawBehind {
+                val flareX = (0.22f + tiltX * 0.25f).coerceIn(0.05f, 0.95f)
+                val flareY = (0.90f + tiltY * 0.12f).coerceIn(0.10f, 0.98f)
+                drawRoundRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFFFFCC66).copy(alpha = glowAlpha),
+                            Color(0xFFFF6D00).copy(alpha = glowAlpha * 0.35f),
+                            Color.Transparent
+                        ),
+                        center = Offset(size.width * flareX, size.height * flareY),
+                        radius = size.width * lerpF(0.55f, 0.78f, focusAmount)
+                    ),
+                    cornerRadius = CornerRadius(24.dp.toPx()),
+                    blendMode = BlendMode.Screen
                 )
             }
-            if (item.secondaryText != null) {
-                Spacer(Modifier.height(4.dp))
-                BasicText(
-                    text = item.secondaryText,
-                    style = subStyle,
-                    modifier = Modifier.fillMaxWidth(),
+            .clip(shape)
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(
+                        Color(0xFF26221E).copy(alpha = lerpF(0.62f, 0.84f, focusAmount)),
+                        Color(0xFF151418).copy(alpha = lerpF(0.50f, 0.76f, focusAmount)),
+                        Color(0xFF2D2620).copy(alpha = lerpF(0.58f, 0.80f, focusAmount))
+                    )
                 )
+            )
+            .border(
+                width = lerpF(0.8f, 1.6f, focusAmount).dp,
+                brush = borderBrush,
+                shape = shape
+            )
+            .clickable(onClick = onClick)
+            .padding(14.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Image(
+                    painter = thumbPainter,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .border(
+                            0.7.dp,
+                            Color.White.copy(alpha = 0.25f),
+                            RoundedCornerShape(10.dp)
+                        )
+                )
+
+                Column(modifier = Modifier.weight(1f)) {
+                    if (line.tag.isNotBlank()) {
+                        Text(
+                            text = line.tag,
+                            color = Color(0xFFFFD180).copy(alpha = 0.85f),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
+                        )
+                    }
+                    Text(
+                        text = line.text,
+                        color = Color.White.copy(alpha = lerpF(0.75f, 1f, focusAmount)),
+                        fontSize = if (isFocused) 15.sp else 13.5.sp,
+                        lineHeight = 19.sp,
+                        fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+            ) {
+                val barY = size.height / 2f
+                drawLine(
+                    color = Color.White.copy(alpha = 0.22f),
+                    start = Offset(0f, barY),
+                    end = Offset(size.width, barY),
+                    strokeWidth = 2.5.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                val fillW = size.width * progress.coerceIn(0f, 1f)
+                drawLine(
+                    brush = Brush.horizontalGradient(
+                        listOf(Color(0xFFFFE082), Color.White)
+                    ),
+                    start = Offset(0f, barY),
+                    end = Offset(fillW, barY),
+                    strokeWidth = 2.8.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawCircle(
+                    color = Color.White,
+                    radius = 3.5.dp.toPx(),
+                    center = Offset(fillW, barY)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("«", color = Color.White.copy(alpha = 0.7f), fontSize = 16.sp)
+                Spacer(Modifier.width(20.dp))
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = lerpF(0.70f, 0.94f, focusAmount))),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "❚❚",
+                        color = Color(0xFF141210),
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Black
+                    )
+                }
+                Spacer(Modifier.width(20.dp))
+                Text("»", color = Color.White.copy(alpha = 0.7f), fontSize = 16.sp)
             }
         }
     }
 }
 
 @Composable
-private fun ChiaroscuroMotes(
-    clockState: State<Float>,
-    progress: Float,
-    primaryColor: Color,
-    highlightColor: Color,
-    modifier: Modifier = Modifier,
+private fun StardustRibbonLayer(
+    particles: List<StardustParticle>,
+    timeSec: Float,
+    band: Int,
+    parallaxOffsetX: Float,
+    parallaxOffsetY: Float,
+    modifier: Modifier = Modifier
 ) {
-    val motes = remember {
-        List(240) { i ->
-            val h1 = fractFloat(sin(i * 12.9898f + 1.23f) * 43758.5453f)
-            val h2 = fractFloat(sin(i * 78.233f + 4.56f) * 24634.6345f)
-            val h3 = fractFloat(sin(i * 39.425f + 7.89f) * 19283.7465f)
-            MoteSpec(
-                xSeed = h1,
-                ySeed = h2,
-                speed = 0.032f + h3 * 0.11f,
-                radiusDp = 1.2f + h3 * 4.2f,
-                driftAmp = 14f + h1 * 44f,
-                phase = h2 * (2f * PI.toFloat()),
-                depth = 0.32f + h3 * 0.68f,
-                warm = i % 3 != 0,
-            )
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+
+        if (band == 0) {
+            for (ribbon in 0..2) {
+                val path = Path()
+                val steps = 48
+                for (s in 0..steps) {
+                    val t = s / steps.toFloat()
+                    val x = w * (0.12f + 0.76f * t) +
+                        sin(t * 7f + timeSec * (1.2f + ribbon * 0.35f) + ribbon * 2f) * (w * 0.14f) +
+                        parallaxOffsetX
+                    val y = h * (0.20f + 0.62f * t) +
+                        cos(t * 5.5f - timeSec * (0.9f + ribbon * 0.2f) + ribbon) * (h * 0.12f) +
+                        parallaxOffsetY
+                    if (s == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                drawPath(
+                    path = path,
+                    brush = Brush.linearGradient(
+                        listOf(
+                            Color.Transparent,
+                            Color(0xFFFFD54F).copy(alpha = 0.22f),
+                            Color(0xFFFFAB40).copy(alpha = 0.35f),
+                            Color.Transparent
+                        )
+                    ),
+                    style = Stroke(width = (3.5f + ribbon * 2f).dp.toPx(), cap = StrokeCap.Round),
+                    blendMode = BlendMode.Screen
+                )
+            }
         }
-    }
 
-    Canvas(modifier) {
-        if (size.width <= 1f || size.height <= 1f) return@Canvas
-        val t = clockState.value
-        val beamXNorm = 0.18f + progress * 0.64f
+        particles.forEach { p ->
+            if (p.band != band) return@forEach
 
-        for (m in motes) {
-            val yNorm = 1f - fractFloat(m.ySeed + t * m.speed)
-            val y = yNorm * size.height
-            val curl = sin(t * (0.7f + m.speed * 4f) + m.phase + yNorm * 4f) * m.driftAmp * density
-            val x = m.xSeed * size.width + curl
+            val angle = p.phase + timeSec * p.speed
+            val swirlX = sin(angle * 1.4f + p.driftOffset) * (w * p.orbitRadiusX)
+            val swirlY = cos(angle * 0.9f + p.driftOffset * 0.5f) * (h * p.orbitRadiusY)
 
-            // Motes flare brightly when passing inside the diagonal chiaroscuro light shaft
-            val beamTargetX = (beamXNorm + (yNorm - 0.5f) * 0.35f) * size.width
-            val distToBeam = abs(x - beamTargetX) / (size.width * 0.30f).coerceAtLeast(1f)
-            val beamLit = (1f - distToBeam * distToBeam).coerceIn(0f, 1f)
-            val edgeFade = sin(yNorm * PI.toFloat()).coerceIn(0f, 1f)
-            val alpha = (0.05f + beamLit * 0.78f) * edgeFade * m.depth
-            if (alpha <= 0.012f) continue
+            val cx = (w * 0.5f) + swirlX + sin(timeSec * 0.5f + p.phase) * 40f + parallaxOffsetX
+            val cy = (h * 0.48f) + swirlY + cos(timeSec * 0.4f + p.phase) * 55f + parallaxOffsetY
 
-            val r = m.radiusDp.dp.toPx() * (0.85f + beamLit * 0.7f)
-            val coreColor = if (m.warm) highlightColor else primaryColor
-            val center = Offset(x, y)
+            val twinkle = 0.35f + 0.65f * ((sin(timeSec * 4.5f + p.driftOffset) + 1f) * 0.5f)
+            val radiusPx = p.size.dp.toPx() * (0.7f + 0.4f * twinkle)
 
-            // Outer soft volumetric halo
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        coreColor.copy(alpha = alpha * 0.34f),
-                        Color.Transparent,
+                        Color(0xFFFFD180).copy(alpha = 0.55f * twinkle),
+                        Color(0xFFFF9100).copy(alpha = 0.18f * twinkle),
+                        Color.Transparent
                     ),
-                    center = center,
-                    radius = r * 5.8f,
+                    center = Offset(cx, cy),
+                    radius = radiusPx * 4.2f
                 ),
-                radius = r * 5.8f,
-                center = center,
-                blendMode = BlendMode.Plus,
+                radius = radiusPx * 4.2f,
+                center = Offset(cx, cy),
+                blendMode = BlendMode.Screen
             )
 
-            // Bright hot core
             drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = alpha * 0.92f),
-                        coreColor.copy(alpha = alpha * 0.58f),
-                        Color.Transparent,
-                    ),
-                    center = center,
-                    radius = r * 2.8f,
-                ),
-                radius = r * 2.8f,
-                center = center,
-                blendMode = BlendMode.Plus,
+                color = Color(0xFFFFF8E1).copy(alpha = 0.92f * twinkle),
+                radius = radiusPx * 0.65f,
+                center = Offset(cx, cy),
+                blendMode = BlendMode.Screen
             )
         }
     }
 }
-
-private fun fractFloat(v: Float): Float = v - floor(v)
