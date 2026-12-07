@@ -10,9 +10,9 @@ jobs:
   copy:
     runs-on: ubuntu-latest
     steps:
-      - name: Mirror fork into private repo
+      - name: Copy fork into private repo
         run: |
-          git clone --mirror https://github.com/samaresh9231/AETHER.git temp-repo
+          git clone --bare https://github.com/samaresh9231/AETHER.git temp-repo
           cd temp-repo
-          git push --mirror https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/samaresh9231/AETHER-private.git
-
+          git push --force https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/samaresh9231/AETHER-private.git --all
+          git push --force https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/samaresh9231/AETHER-private.git --tags
