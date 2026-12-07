@@ -1,24 +1,46 @@
-package com.aether.ui.lyrics // Match your Verse.kt package
+package app.aether.ui.lyrics
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
-import androidx.compose.runtime.*
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -26,25 +48,32 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
-import kotlin.math.*
+import app.aether.core.lyrics.LyricsLine
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.random.Random
-
-data class VerseLine(
-    val timeMs: Long,
-    val text: String,
-    val tag: String = ""
-)
 
 private data class StardustParticle(
     val orbitRadiusX: Float,
@@ -52,13 +81,10 @@ private data class StardustParticle(
     val phase: Float,
     val speed: Float,
     val size: Float,
-    val band: Int, // 0 = behind active card, 1 = foreground ribbon
+    val band: Int,
     val driftOffset: Float
 )
 
-/**
- * Fixed 3D resting place ("home slot") for each parked lyric card around Spider-Man.
- */
 private data class OrbitalSlot(
     val xFrac: Float,
     val yFrac: Float,
@@ -70,44 +96,63 @@ private data class OrbitalSlot(
 )
 
 private val ORBITAL_SLOTS = listOf(
-    OrbitalSlot(xFrac = -0.26f, yFrac = -0.31f, rotY = 20f, rotX = -9f, rotZ = -5.5f, restScale = 0.70f, restBlurDp = 6.0f), // Top-Left
-    OrbitalSlot(xFrac = 0.27f, yFrac = -0.04f, rotY = -20f, rotX = -2f, rotZ = 4.5f, restScale = 0.73f, restBlurDp = 5.0f),  // Mid-Right
-    OrbitalSlot(xFrac = -0.25f, yFrac = 0.26f, rotY = 18f, rotX = 9f, rotZ = -4.5f, restScale = 0.69f, restBlurDp = 6.5f),   // Bottom-Left
-    OrbitalSlot(xFrac = 0.26f, yFrac = -0.30f, rotY = -19f, rotX = -10f, rotZ = 5.5f, restScale = 0.70f, restBlurDp = 6.0f), // Top-Right
-    OrbitalSlot(xFrac = -0.27f, yFrac = -0.02f, rotY = 21f, rotX = 2f, rotZ = -4.5f, restScale = 0.73f, restBlurDp = 5.0f),  // Mid-Left
-    OrbitalSlot(xFrac = 0.25f, yFrac = 0.27f, rotY = -18f, rotX = 10f, rotZ = 4.5f, restScale = 0.69f, restBlurDp = 6.5f)    // Bottom-Right
+    OrbitalSlot(xFrac = -0.26f, yFrac = -0.30f, rotY = 20f, rotX = -9f, rotZ = -5.5f, restScale = 0.70f, restBlurDp = 5.5f),
+    OrbitalSlot(xFrac = 0.27f, yFrac = -0.04f, rotY = -20f, rotX = -2f, rotZ = 4.5f, restScale = 0.73f, restBlurDp = 4.5f),
+    OrbitalSlot(xFrac = -0.25f, yFrac = 0.25f, rotY = 18f, rotX = 9f, rotZ = -4.5f, restScale = 0.69f, restBlurDp = 6.0f),
+    OrbitalSlot(xFrac = 0.26f, yFrac = -0.29f, rotY = -19f, rotX = -10f, rotZ = 5.5f, restScale = 0.70f, restBlurDp = 5.5f),
+    OrbitalSlot(xFrac = -0.27f, yFrac = -0.02f, rotY = 21f, rotX = 2f, rotZ = -4.5f, restScale = 0.73f, restBlurDp = 4.5f),
+    OrbitalSlot(xFrac = 0.25f, yFrac = 0.26f, rotY = -18f, rotX = 10f, rotZ = 4.5f, restScale = 0.69f, restBlurDp = 6.0f)
 )
 
 private fun lerpF(start: Float, stop: Float, fraction: Float): Float =
     start + (stop - start) * fraction
 
-/**
- * Lock-free target holder so raw sensor events never trigger Compose recompositions.
- */
+private fun formatTimestamp(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val min = totalSec / 60L
+    val sec = totalSec % 60L
+    val mStr = if (min < 10L) "0$min" else "$min"
+    val sStr = if (sec < 10L) "0$sec" else "$sec"
+    return "[$mStr:$sStr]"
+}
+
+private fun findActiveVLineIndex(vLines: List<VLine>, posMs: Long): Int {
+    if (vLines.isEmpty()) return -1
+    var active = -1
+    for (i in vLines.indices) {
+        if (vLines[i].timeMs <= posMs) {
+            active = i
+        }
+    }
+    return active
+}
+
 private class SpatialTiltTarget {
     @Volatile var x: Float = 0f
     @Volatile var y: Float = 0f
 }
 
-/**
- * Apple iOS Spatial Wallpaper-style tilt tracker:
- * - Uses TYPE_GAME_ROTATION_VECTOR (gyro + accelerometer fusion, zero compass drift).
- * - Projects initial screen normal onto current device axes (zero gimbal lock).
- * - Gently auto-recenters when you change posture (sitting, lying down, etc.).
- * - Falls back cleanly to accelerometer, or stays at 0f on sensorless devices.
- */
 @Composable
-private fun rememberSpatialTiltTarget(enabled: Boolean): SpatialTiltTarget {
+private fun rememberOptionalDrawableBitmap(drawableName: String): ImageBitmap? {
+    val context = LocalContext.current
+    return remember(context, drawableName) {
+        runCatching {
+            val resId = context.resources.getIdentifier(drawableName, "drawable", context.packageName)
+            if (resId != 0) {
+                BitmapFactory.decodeResource(context.resources, resId)?.asImageBitmap()
+            } else {
+                null
+            }
+        }.getOrNull()
+    }
+}
+
+@Composable
+private fun rememberSpatialTiltTarget(): SpatialTiltTarget {
     val context = LocalContext.current
     val target = remember { SpatialTiltTarget() }
 
-    DisposableEffect(context, enabled) {
-        if (!enabled) {
-            target.x = 0f
-            target.y = 0f
-            return@DisposableEffect onDispose {}
-        }
-
+    DisposableEffect(context) {
         val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         if (sensorManager == null) {
             return@DisposableEffect onDispose {}
@@ -196,47 +241,55 @@ private fun rememberSpatialTiltTarget(enabled: Boolean): SpatialTiltTarget {
     return target
 }
 
-/**
- * Spatial Stardust Verse Style — GPU-heavy 3D orbital frosted glass lyrics
- * with Apple Spatial Wallpaper-style parallax and fly-to-screen card focus.
- */
 @Composable
-fun SpatialStardustVerse(
-    lyrics: List<VerseLine>,
-    activeIndex: Int,
-    trackProgress: Float, // 0f..1f
-    backgroundPainter: Painter,
-    cardThumbPainter: Painter = backgroundPainter,
-    onLineClick: (Int) -> Unit = {},
+fun Verse(
+    lines: List<LyricsLine>,
+    glosses: List<String?>,
+    positionNow: () -> Long,
+    playing: Boolean,
+    onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
-    enableParallax: Boolean = true,
-    parallaxStrength: Float = 1f
+    onFollowing: (Boolean) -> Unit = {},
+    latinFirst: Boolean = false
 ) {
+    val vLines = remember(lines) { VLine.of(lines) }
     val density = LocalDensity.current.density
-    val tiltTarget = rememberSpatialTiltTarget(enabled = enableParallax)
+    val tiltTarget = rememberSpatialTiltTarget()
+    val spidermanBitmap = rememberOptionalDrawableBitmap("spiderman_bg")
+
+    LaunchedEffect(Unit) {
+        onFollowing(true)
+    }
 
     var timeSec by remember { mutableFloatStateOf(0f) }
     var smoothTiltX by remember { mutableFloatStateOf(0f) }
     var smoothTiltY by remember { mutableFloatStateOf(0f) }
+    var currentPosMs by remember { mutableLongStateOf(0L) }
+    var activeIndex by remember { mutableIntStateOf(-1) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(vLines, playing) {
         var lastNanos = 0L
         while (true) {
             withFrameNanos { frameNanos ->
-                if (lastNanos != 0L) {
-                    val dt = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                    timeSec += dt
-                    val follow = 1f - exp(-dt * 9.5f)
-                    smoothTiltX += (tiltTarget.x - smoothTiltX) * follow
-                    smoothTiltY += (tiltTarget.y - smoothTiltY) * follow
+                val dt = if (lastNanos != 0L) {
+                    ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                } else {
+                    0f
                 }
                 lastNanos = frameNanos
+
+                timeSec += if (playing) dt else dt * 0.25f
+
+                val follow = 1f - exp(-dt * 9.5f)
+                smoothTiltX += (tiltTarget.x - smoothTiltX) * follow
+                smoothTiltY += (tiltTarget.y - smoothTiltY) * follow
+
+                val pos = positionNow()
+                currentPosMs = pos
+                activeIndex = findActiveVLineIndex(vLines, pos)
             }
         }
     }
-
-    val px = smoothTiltX * parallaxStrength
-    val py = smoothTiltY * parallaxStrength
 
     val particles = remember {
         val rng = Random(42)
@@ -253,35 +306,48 @@ fun SpatialStardustVerse(
         }
     }
 
+    val px = smoothTiltX
+    val py = smoothTiltY
+
+    val activeProgress = remember(activeIndex, currentPosMs, vLines) {
+        val curr = vLines.getOrNull(activeIndex) ?: return@remember 0f
+        val next = vLines.getOrNull(activeIndex + 1)
+        val startMs = curr.timeMs
+        val endMs = curr.sungUntilMs ?: next?.timeMs ?: (startMs + 4000L)
+        val durationMs = (endMs - startMs).coerceAtLeast(300L)
+        ((currentPosMs - startMs).toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF0A0A0D))
             .clip(RectangleShape)
     ) {
-        // PLANE 0: DEEP SPIDER-MAN BACKDROP
-        val bgScale = 1.18f + sin(timeSec * 0.55f) * 0.035f
-        val bgTiltY = sin(timeSec * 0.4f) * 2.5f + px * 7.5f
-        val bgTiltX = cos(timeSec * 0.35f) * 1.8f - py * 6.5f
+        // PLANE 0: OPTIONAL SPIDER-MAN SPATIAL BACKDROP (loads res/drawable/spiderman_bg.* if present)
+        if (spidermanBitmap != null) {
+            val bgScale = 1.18f + sin(timeSec * 0.55f) * 0.035f
+            val bgTiltY = sin(timeSec * 0.4f) * 2.5f + px * 7.5f
+            val bgTiltX = cos(timeSec * 0.35f) * 1.8f - py * 6.5f
 
-        Image(
-            painter = backgroundPainter,
-            contentDescription = "Verse Backdrop",
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    scaleX = bgScale
-                    scaleY = bgScale
-                    translationX = -px * 22f * density
-                    translationY = -py * 18f * density
-                    rotationY = bgTiltY
-                    rotationX = bgTiltX
-                    cameraDistance = 14f * density
-                }
-        )
+            Image(
+                bitmap = spidermanBitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = bgScale
+                        scaleY = bgScale
+                        translationX = -px * 22f * density
+                        translationY = -py * 18f * density
+                        rotationY = bgTiltY
+                        rotationX = bgTiltX
+                        cameraDistance = 14f * density
+                    }
+            )
+        }
 
-        // PLANE 1A: MOODY VIGNETTE + TILT-REACTIVE VOLUMETRIC LAMP BLOOM
+        // PLANE 1A: CINEMATIC DEPTH VIGNETTE + TILT-REACTIVE GOLDEN BLOOM
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -289,10 +355,10 @@ fun SpatialStardustVerse(
                     drawRect(
                         brush = Brush.verticalGradient(
                             colors = listOf(
-                                Color(0x99080A0F),
-                                Color(0x26080A0F),
                                 Color(0x88080A0F),
-                                Color(0xCC050608)
+                                Color(0x22080A0F),
+                                Color(0x66080A0F),
+                                Color(0xB8050608)
                             )
                         )
                     )
@@ -327,8 +393,8 @@ fun SpatialStardustVerse(
                 .zIndex(1f)
         )
 
-        // PLANE 2: FLOATING 3D CARDS — COME RIGHT UP NEAR THE SCREEN ON ACTIVE, RETURN TO PLACE AFTER
-        if (lyrics.isNotEmpty()) {
+        // PLANE 2: FLOATING 3D CARDS — SURGE NEAR SCREEN WHEN ACTIVE, RETURN TO SLOT AFTER
+        if (vLines.isNotEmpty()) {
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
@@ -338,17 +404,16 @@ fun SpatialStardustVerse(
                 val maxW = constraints.maxWidth.toFloat()
                 val maxH = constraints.maxHeight.toFloat()
 
-                val anchorIndex = activeIndex.coerceIn(0, lyrics.lastIndex)
+                val anchorIndex = activeIndex.coerceIn(0, vLines.lastIndex)
                 val windowStart = (anchorIndex - 2).coerceAtLeast(0)
-                val windowEnd = (windowStart + 5).coerceAtMost(lyrics.lastIndex)
+                val windowEnd = (windowStart + 5).coerceAtMost(vLines.lastIndex)
 
                 for (index in windowStart..windowEnd) {
                     key(index) {
+                        val vLine = vLines[index]
                         val isActive = index == activeIndex
                         val slot = ORBITAL_SLOTS[index % ORBITAL_SLOTS.size]
 
-                        // Independent spring per card:
-                        // 0f = parked in its orbital slot, 1f = surged right up near the screen glass
                         val focusAnim = remember { Animatable(0f) }
                         LaunchedEffect(isActive) {
                             focusAnim.animateTo(
@@ -360,16 +425,17 @@ fun SpatialStardustVerse(
                             )
                         }
 
-                        val appearAlpha by animateFloatAsState(
-                            targetValue = 1f,
-                            animationSpec = spring(stiffness = Spring.StiffnessLow),
-                            label = "CardAppearAlpha"
-                        )
+                        val appearAnim = remember { Animatable(0f) }
+                        LaunchedEffect(Unit) {
+                            appearAnim.animateTo(
+                                targetValue = 1f,
+                                animationSpec = spring(stiffness = Spring.StiffnessLow)
+                            )
+                        }
 
                         val focus = focusAnim.value
                         val focusClamped = focus.coerceIn(0f, 1f)
 
-                        // Curved 3D trajectory so incoming card sweeps forward around retreating card
                         val flightArc = sin(focusClamped * PI.toFloat())
                         val sideSign = if (slot.xFrac < 0f) -1f else 1f
 
@@ -383,16 +449,13 @@ fun SpatialStardustVerse(
                         val posX = lerpF(homeX, 0f, focus) + (sideSign * flightArc * 22f * density)
                         val posY = lerpF(homeY, 0f, focus) - (flightArc * 16f * density)
 
-                        // Strong depth-weighted Apple Spatial Parallax:
-                        // parked cards stay deep (-0.18f), active card floats right behind the glass (1.35f)
                         val depthPlane = lerpF(-0.18f, 1.35f, focusClamped)
                         val cardParallaxX = px * 28f * density * depthPlane
                         val cardParallaxY = py * 22f * density * depthPlane
 
-                        // Surges up to 1.26x near the screen, then shrinks back to its resting slot
-                        val scale = lerpF(slot.restScale, 1.26f, focus)
+                        val scale = lerpF(slot.restScale, 1.24f, focus)
                         val blurRadius = lerpF(slot.restBlurDp, 0f, focusClamped).coerceAtLeast(0f)
-                        val alpha = lerpF(0.64f, 1f, focusClamped) * appearAlpha
+                        val alpha = lerpF(0.64f, 1f, focusClamped) * appearAnim.value
 
                         val rotY = lerpF(slot.rotY, 0f, focus) +
                             sin(timeSec * 0.85f + index) * lerpF(5f, 1.5f, focusClamped) +
@@ -403,18 +466,24 @@ fun SpatialStardustVerse(
                         val rotZ = lerpF(slot.rotZ, 0f, focus) +
                             sin(timeSec * 0.6f + index * 2f) * lerpF(2f, 0.5f, focusClamped)
 
-                        // Active card rises cleanly above foreground stardust & retreating cards
                         val cardZ = 2f + (focusClamped * 24f) + (if (isActive) 4f else 0f)
 
+                        val gloss = glosses.getOrNull(vLine.origin)?.takeIf { it.isNotBlank() }
+                        val primaryText = if (latinFirst && gloss != null) gloss else vLine.text
+                        val secondaryText = if (latinFirst && gloss != null) vLine.text else gloss
+
                         FloatingGlassLyricCard(
-                            line = lyrics[index],
-                            thumbPainter = cardThumbPainter,
+                            primaryText = primaryText,
+                            secondaryText = secondaryText,
+                            timestampLabel = formatTimestamp(vLine.timeMs),
+                            thumbBitmap = spidermanBitmap,
                             focusAmount = focusClamped,
-                            progress = if (isActive) trackProgress else ((index * 0.19f) % 1f),
+                            progress = if (isActive) activeProgress else if (index < activeIndex) 1f else 0f,
+                            playing = playing,
                             shimmerPhase = timeSec * 1.4f + index * 1.1f + (px * 1.8f) + (py * 1.2f),
                             tiltX = px,
                             tiltY = py,
-                            onClick = { onLineClick(index) },
+                            onClick = { onSeek(vLine.timeMs) },
                             modifier = Modifier
                                 .zIndex(cardZ)
                                 .width(268.dp)
@@ -427,7 +496,6 @@ fun SpatialStardustVerse(
                                     rotationY = rotY
                                     rotationZ = rotZ
                                     this.alpha = alpha
-                                    // Tighter camera distance when near screen enhances 3D proximity feel
                                     cameraDistance = lerpF(12f, 8.5f, focusClamped) * density
                                 }
                                 .then(
@@ -455,10 +523,13 @@ fun SpatialStardustVerse(
 
 @Composable
 private fun FloatingGlassLyricCard(
-    line: VerseLine,
-    thumbPainter: Painter,
+    primaryText: String,
+    secondaryText: String?,
+    timestampLabel: String,
+    thumbBitmap: ImageBitmap?,
     focusAmount: Float,
     progress: Float,
+    playing: Boolean,
     shimmerPhase: Float,
     tiltX: Float,
     tiltY: Float,
@@ -496,7 +567,7 @@ private fun FloatingGlassLyricCard(
                         center = Offset(size.width * flareX, size.height * flareY),
                         radius = size.width * lerpF(0.55f, 0.78f, focusAmount)
                     ),
-                    cornerRadius = CornerRadius(24.dp.toPx()),
+                    cornerRadius = CornerRadius(24.dp.toPx(), 24.dp.toPx()),
                     blendMode = BlendMode.Screen
                 )
             }
@@ -515,7 +586,11 @@ private fun FloatingGlassLyricCard(
                 brush = borderBrush,
                 shape = shape
             )
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
             .padding(14.dp)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -523,39 +598,74 @@ private fun FloatingGlassLyricCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Image(
-                    painter = thumbPainter,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
+                Box(
                     modifier = Modifier
                         .size(46.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .border(
-                            0.7.dp,
-                            Color.White.copy(alpha = 0.25f),
-                            RoundedCornerShape(10.dp)
+                        .background(
+                            Brush.linearGradient(
+                                listOf(Color(0xFF3A2D21), Color(0xFF191519))
+                            )
                         )
-                )
-
-                Column(modifier = Modifier.weight(1f)) {
-                    if (line.tag.isNotBlank()) {
-                        Text(
-                            text = line.tag,
-                            color = Color(0xFFFFD180).copy(alpha = 0.85f),
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1
+                        .border(
+                            width = 0.7.dp,
+                            color = Color.White.copy(alpha = 0.25f),
+                            shape = RoundedCornerShape(10.dp)
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (thumbBitmap != null) {
+                        Image(
+                            bitmap = thumbBitmap,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        BasicText(
+                            text = "✦",
+                            style = TextStyle(
+                                color = Color(0xFFFFD180).copy(alpha = lerpF(0.55f, 1f, focusAmount)),
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         )
                     }
-                    Text(
-                        text = line.text,
-                        color = Color.White.copy(alpha = lerpF(0.75f, 1f, focusAmount)),
-                        fontSize = if (isFocused) 15.sp else 13.5.sp,
-                        lineHeight = 19.sp,
-                        fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Normal,
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    BasicText(
+                        text = timestampLabel,
+                        style = TextStyle(
+                            color = Color(0xFFFFD180).copy(alpha = 0.85f),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        maxLines = 1
+                    )
+                    BasicText(
+                        text = primaryText,
+                        style = TextStyle(
+                            color = Color.White.copy(alpha = lerpF(0.75f, 1f, focusAmount)),
+                            fontSize = if (isFocused) 15.sp else 13.5.sp,
+                            lineHeight = 19.sp,
+                            fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Normal
+                        ),
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (!secondaryText.isNullOrBlank()) {
+                        BasicText(
+                            text = secondaryText,
+                            style = TextStyle(
+                                color = Color.White.copy(alpha = lerpF(0.42f, 0.68f, focusAmount)),
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp
+                            ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 
@@ -594,7 +704,13 @@ private fun FloatingGlassLyricCard(
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("«", color = Color.White.copy(alpha = 0.7f), fontSize = 16.sp)
+                BasicText(
+                    text = "«",
+                    style = TextStyle(
+                        color = Color.White.copy(alpha = 0.7f),
+                        fontSize = 16.sp
+                    )
+                )
                 Spacer(Modifier.width(20.dp))
                 Box(
                     modifier = Modifier
@@ -603,15 +719,23 @@ private fun FloatingGlassLyricCard(
                         .background(Color.White.copy(alpha = lerpF(0.70f, 0.94f, focusAmount))),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = "❚❚",
-                        color = Color(0xFF141210),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Black
+                    BasicText(
+                        text = if (playing) "❚❚" else "▶",
+                        style = TextStyle(
+                            color = Color(0xFF141210),
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Black
+                        )
                     )
                 }
                 Spacer(Modifier.width(20.dp))
-                Text("»", color = Color.White.copy(alpha = 0.7f), fontSize = 16.sp)
+                BasicText(
+                    text = "»",
+                    style = TextStyle(
+                        color = Color.White.copy(alpha = 0.7f),
+                        fontSize = 16.sp
+                    )
+                )
             }
         }
     }
