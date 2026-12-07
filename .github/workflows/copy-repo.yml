@@ -1,0 +1,18 @@
+name: Copy Fork to Private Repo
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mirror fork into private repo
+        run: |
+          git clone --mirror https://github.com/samaresh9231/AETHER.git temp-repo
+          cd temp-repo
+          git push --mirror https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/samaresh9231/AETHER-private.git
+
