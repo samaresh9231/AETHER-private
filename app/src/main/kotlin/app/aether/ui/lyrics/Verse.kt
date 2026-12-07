@@ -39,6 +39,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
@@ -84,13 +85,17 @@ private data class CardSlot(
     val restScale: Float
 )
 
+// Resting spots sit on the left/right of the subject so Spider-Man stays visible in the middle.
 private val CARD_SLOTS = listOf(
-    CardSlot(xFrac = -0.24f, yFrac = -0.28f, rotY = 16f, rotX = -7f, rotZ = -4f, restScale = 0.72f),
-    CardSlot(xFrac = 0.25f, yFrac = -0.05f, rotY = -16f, rotX = -2f, rotZ = 3.5f, restScale = 0.75f),
-    CardSlot(xFrac = -0.23f, yFrac = 0.24f, rotY = 15f, rotX = 7f, rotZ = -3.5f, restScale = 0.71f),
-    CardSlot(xFrac = 0.24f, yFrac = -0.27f, rotY = -15f, rotX = -8f, rotZ = 4f, restScale = 0.72f),
-    CardSlot(xFrac = 0.23f, yFrac = 0.25f, rotY = -14f, rotX = 8f, rotZ = 3.5f, restScale = 0.71f)
+    CardSlot(xFrac = -0.31f, yFrac = -0.36f, rotY = 16f, rotX = -7f, rotZ = -4f, restScale = 0.74f),
+    CardSlot(xFrac = 0.31f, yFrac = -0.22f, rotY = -16f, rotX = -3f, rotZ = 3.5f, restScale = 0.76f),
+    CardSlot(xFrac = -0.31f, yFrac = -0.12f, rotY = 15f, rotX = 4f, rotZ = -3.5f, restScale = 0.72f),
+    CardSlot(xFrac = 0.31f, yFrac = 0.30f, rotY = -15f, rotX = 8f, rotZ = 4f, restScale = 0.74f),
+    CardSlot(xFrac = -0.31f, yFrac = 0.26f, rotY = 14f, rotX = 8f, rotZ = -3.5f, restScale = 0.72f)
 )
+
+// Where the active card flies to (fraction of height, below Spider-Man). 0f = dead center.
+private const val FOCUS_Y_FRAC = 0.30f
 
 private fun mix(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 
@@ -104,12 +109,9 @@ private fun formatTime(ms: Long): String {
 }
 
 private fun findActiveIndex(vLines: List<VLine>, posMs: Long): Int {
-    if (vLines.isEmpty()) return -1
     var found = -1
     for (i in vLines.indices) {
-        if (vLines[i].timeMs <= posMs) {
-            found = i
-        }
+        if (vLines[i].timeMs <= posMs) found = i else break
     }
     return found
 }
@@ -124,8 +126,21 @@ private fun rememberOptionalBackdrop(name: String): ImageBitmap? {
     val context = LocalContext.current
     return remember(context, name) {
         runCatching {
-            val id = context.resources.getIdentifier(name, "drawable", context.packageName)
-            if (id != 0) BitmapFactory.decodeResource(context.resources, id)?.asImageBitmap() else null
+            val res = context.resources
+            val id = res.getIdentifier(name, "drawable", context.packageName)
+            if (id == 0) return@runCatching null
+
+            // Downsample so big wallpapers don't blow memory on old phones
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeResource(res, id, bounds)
+            var sample = 1
+            while (bounds.outHeight / (sample * 2) >= 1400) sample *= 2
+
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inScaled = false
+            }
+            BitmapFactory.decodeResource(res, id, opts)?.asImageBitmap()
         }.getOrNull()
     }
 }
@@ -231,10 +246,13 @@ fun Verse(
         onFollowing(true)
     }
 
+    // These change every frame but are ONLY read inside draw/graphicsLayer lambdas,
+    // so the whole screen doesn't recompose 60 times a second (big win on old phones).
     var timeSec by remember { mutableStateOf(0f) }
     var tiltX by remember { mutableStateOf(0f) }
     var tiltY by remember { mutableStateOf(0f) }
     var posMs by remember { mutableStateOf(0L) }
+    // Changes only when the line changes
     var activeIndex by remember { mutableStateOf(-1) }
 
     LaunchedEffect(vLines, playing) {
@@ -263,7 +281,7 @@ fun Verse(
 
     val motes = remember {
         val rng = Random(7)
-        List(70) {
+        List(40) {
             DustMote(
                 xFrac = rng.nextFloat(),
                 yFrac = rng.nextFloat(),
@@ -275,13 +293,17 @@ fun Verse(
         }
     }
 
-    val activeProgress = remember(activeIndex, posMs, vLines) {
-        val curr = vLines.getOrNull(activeIndex) ?: return@remember 0f
-        val next = vLines.getOrNull(activeIndex + 1)
+    // Read inside the card's draw lambda only
+    fun progressFor(index: Int): Float {
+        val a = activeIndex
+        if (index < a) return 1f
+        if (index > a) return 0f
+        val curr = vLines.getOrNull(a) ?: return 0f
+        val next = vLines.getOrNull(a + 1)
         val start = curr.timeMs
         val end = curr.sungUntilMs ?: next?.timeMs ?: (start + 4000L)
         val span = (end - start).coerceAtLeast(300L)
-        ((posMs - start).toFloat() / span.toFloat()).coerceIn(0f, 1f)
+        return ((posMs - start).toFloat() / span.toFloat()).coerceIn(0f, 1f)
     }
 
     Box(
@@ -289,7 +311,7 @@ fun Verse(
             .fillMaxSize()
             .clip(RectangleShape)
     ) {
-        // Optional Spider-Man spatial wallpaper (loads res/drawable/spiderman_bg.jpg if added)
+        // Spider-Man wallpaper with Apple-style parallax (loads res/drawable/spiderman_bg.jpg)
         if (backdrop != null) {
             Image(
                 bitmap = backdrop,
@@ -356,7 +378,8 @@ fun Verse(
             }
         }
 
-        // Floating 3D lyric cards: active card glides near screen, then returns to its slot
+        // Floating 3D lyric cards: the active card flies toward the screen,
+        // then glides back to its slot while the next one comes forward.
         if (vLines.isNotEmpty()) {
             BoxWithConstraints(
                 modifier = Modifier
@@ -393,24 +416,22 @@ fun Verse(
                         val arc = sin(fClamped * PI.toFloat())
                         val side = if (slot.xFrac < 0f) -1f else 1f
 
-                        val idleAmp = mix(1f, 0.2f, fClamped)
-                        val driftX = sin(timeSec * 1.0f + index * 1.6f) * 14f * idleAmp
-                        val driftY = cos(timeSec * 0.85f + index * 1.2f) * 10f * idleAmp
-
-                        val posX = mix(slot.xFrac * maxW, 0f, focus) + side * arc * 18f * density
-                        val posY = mix(slot.yFrac * maxH, 0f, focus) - arc * 12f * density
+                        val baseX = mix(slot.xFrac * maxW, 0f, focus) + side * arc * 18f * density
+                        val baseY = mix(slot.yFrac * maxH, FOCUS_Y_FRAC * maxH, focus) - arc * 12f * density
 
                         val depth = mix(-0.15f, 1.15f, fClamped)
-                        val pxOffset = tiltX * 22f * density * depth
-                        val pyOffset = tiltY * 16f * density * depth
+                        val idleAmp = mix(1f, 0.2f, fClamped)
 
                         val scale = mix(slot.restScale, 1.18f, focus)
-                        val alpha = mix(0.45f, 1f, fClamped)
+                        val alpha = mix(0.55f, 1f, fClamped)
 
-                        val rotY = mix(slot.rotY, 0f, focus) + tiltX * mix(4f, 10f, fClamped)
-                        val rotX = mix(slot.rotX, 0f, focus) - tiltY * mix(3f, 8f, fClamped)
+                        val rotYBase = mix(slot.rotY, 0f, focus)
+                        val rotXBase = mix(slot.rotX, 0f, focus)
                         val rotZ = mix(slot.rotZ, 0f, focus)
+                        val tiltYGain = mix(4f, 10f, fClamped)
+                        val tiltXGain = mix(3f, 8f, fClamped)
 
+                        val camDist = mix(12f, 9f, fClamped) * density
                         val cardZ = 2f + fClamped * 20f + if (isActive) 3f else 0f
 
                         val gloss = glosses.getOrNull(vLine.origin)?.takeIf { it.isNotBlank() }
@@ -423,22 +444,25 @@ fun Verse(
                             timeLabel = formatTime(vLine.timeMs),
                             thumb = backdrop,
                             focus = fClamped,
-                            progress = if (isActive) activeProgress else if (index < activeIndex) 1f else 0f,
+                            progress = { progressFor(index) },
                             playing = playing,
                             onClick = { onSeek(vLine.timeMs) },
                             modifier = Modifier
                                 .zIndex(cardZ)
-                                .width(264.dp)
+                                .width(248.dp)
                                 .graphicsLayer {
-                                    translationX = posX + driftX + pxOffset
-                                    translationY = posY + driftY + pyOffset
+                                    // time + tilt are read here, in the layer phase only
+                                    val driftX = sin(timeSec * 1.0f + index * 1.6f) * 14f * idleAmp
+                                    val driftY = cos(timeSec * 0.85f + index * 1.2f) * 10f * idleAmp
+                                    translationX = baseX + driftX + tiltX * 22f * density * depth
+                                    translationY = baseY + driftY + tiltY * 16f * density * depth
                                     scaleX = scale
                                     scaleY = scale
-                                    rotationX = rotX
-                                    rotationY = rotY
+                                    rotationX = rotXBase - tiltY * tiltXGain
+                                    rotationY = rotYBase + tiltX * tiltYGain
                                     rotationZ = rotZ
                                     this.alpha = alpha
-                                    cameraDistance = mix(12f, 9f, fClamped) * density
+                                    cameraDistance = camDist
                                 }
                         )
                     }
@@ -455,7 +479,7 @@ private fun LyricGlassCard(
     timeLabel: String,
     thumb: ImageBitmap?,
     focus: Float,
-    progress: Float,
+    progress: () -> Float,
     playing: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -511,6 +535,7 @@ private fun LyricGlassCard(
                             bitmap = thumb,
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
+                            alignment = BiasAlignment(0f, 0.15f),
                             modifier = Modifier.fillMaxSize()
                         )
                     } else {
@@ -566,6 +591,7 @@ private fun LyricGlassCard(
                     .fillMaxWidth()
                     .height(6.dp)
             ) {
+                val p = progress().coerceIn(0f, 1f)
                 val y = size.height / 2f
                 drawLine(
                     color = Color.White.copy(alpha = 0.22f),
@@ -574,7 +600,7 @@ private fun LyricGlassCard(
                     strokeWidth = 2.4.dp.toPx(),
                     cap = StrokeCap.Round
                 )
-                val fill = size.width * progress.coerceIn(0f, 1f)
+                val fill = size.width * p
                 drawLine(
                     brush = Brush.horizontalGradient(listOf(Color(0xFFFFE082), Color.White)),
                     start = Offset(0f, y),
