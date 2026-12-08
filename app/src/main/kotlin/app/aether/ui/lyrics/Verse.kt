@@ -37,7 +37,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -77,13 +79,13 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 
 // AGSL Volumetric Stage Smoke Shader (Domain-Warped 5-Octave FBM)
-// Runs on GPU (Android 13+ / API 33+). Produces real turbulent concert CO2/fog plumes.
+// Runs on GPU (Android 13+ / API 33+). Spec-safe math for Mali & Adreno GPUs.
 private const val STAGE_SMOKE_AGSL = """
 uniform float2 iResolution;
 uniform float iTime;
-uniform float iBeat;      // 0..1 sharp beat impact
-uniform float iCloud;     // 0..1 lingering billowing smoke density
-uniform float2 iTilt;     // gyro parallax wind
+uniform float iBeat;      // 0..1.2 sharp drum/bass punch
+uniform float iCloud;     // 0..1.0 lingering billowing smoke density
+uniform float2 iTilt;     // gyro wind parallax
 
 float hash(float2 p) {
     p = fract(p * float2(123.34, 456.21));
@@ -115,25 +117,25 @@ float fbm(float2 p) {
 }
 
 half4 main(float2 fragCoord) {
-    float2 uv = fragCoord / iResolution;
-    // yFromBottom: 0.0 at very bottom edge, 1.0 at top
+    float2 res = max(iResolution, float2(1.0, 1.0));
+    float2 uv = fragCoord / res;
+    // yBot: 0.0 at bottom edge, 1.0 at top edge
     float yBot = 1.0 - uv.y;
 
-    // Early out for upper screen when smoke hasn't reached there
     float reach = 0.42 + iCloud * 0.48 + iBeat * 0.16;
-    if (yBot > reach + 0.18) {
+    if (yBot > reach + 0.15) {
         return half4(0.0);
     }
 
-    float aspect = iResolution.x / max(iResolution.y, 1.0);
+    float aspect = res.x / res.y;
     float2 p = float2((uv.x - 0.5) * aspect, yBot);
 
-    // Gyro wind + upward pressurized rush
-    float riseSpeed = iTime * 0.55 + iBeat * 0.35;
+    // Pressurized upward surge + gyro wind drift
+    float riseSpeed = iTime * 0.58 + iBeat * 0.38;
     p.x -= iTilt.x * 0.18 * (0.2 + yBot);
     p.y -= riseSpeed;
 
-    // Double domain-warping for hyper-realistic curling eddies
+    // Double domain-warping for realistic turbulent stage fog eddies
     float2 q = float2(
         fbm(p * 2.4 + float2(0.0, iTime * 0.22)),
         fbm(p * 2.4 + float2(5.2, 1.3 - iTime * 0.18))
@@ -144,32 +146,34 @@ half4 main(float2 fragCoord) {
     );
     float f = fbm(p * 2.8 + 2.6 * r);
 
-    // 3 pressurized stage nozzles at bottom (left, center, right)
-    float n1 = exp(-pow((uv.x - 0.20) * 3.8, 2.0));
-    float n2 = exp(-pow((uv.x - 0.50) * 3.4, 2.0));
-    float n3 = exp(-pow((uv.x - 0.80) * 3.8, 2.0));
+    // 3 pressurized bottom stage nozzles (left, center, right)
+    float d1 = (uv.x - 0.20) * 3.8;
+    float d2 = (uv.x - 0.50) * 3.4;
+    float d3 = (uv.x - 0.80) * 3.8;
+    float n1 = exp(-(d1 * d1));
+    float n2 = exp(-(d2 * d2));
+    float n3 = exp(-(d3 * d3));
     float nozzleMask = clamp(0.45 + 0.75 * max(n2, max(n1, n3)), 0.0, 1.2);
 
-    // Vertical falloff: thick at bottom, curling wisps into the lyrics
-    float verticalMask = smoothstep(reach, 0.0, yBot);
-    verticalMask = pow(verticalMask, 1.25);
+    // Spec-safe vertical falloff (thick at bottom, curling wisps into lyrics)
+    float verticalMask = 1.0 - smoothstep(0.0, max(reach, 0.01), yBot);
+    verticalMask = verticalMask * verticalMask;
 
-    // Shape the smoke density
     float density = smoothstep(0.28, 0.82, f) * verticalMask * nozzleMask;
-    float intensity = clamp(iCloud * 0.85 + iBeat * 0.65, 0.0, 1.35);
+    float intensity = clamp(iCloud * 0.88 + iBeat * 0.68, 0.0, 1.35);
     density *= intensity;
 
-    // Volumetric shading: cool backlit silver-blue core with bright stage-lit rim on beats
-    float rim = smoothstep(0.45, 0.92, f * r.x + iBeat * 0.35);
+    // Volumetric backlit shading: deep silver-blue core + bright stage-lit rim on beats
+    float rim = smoothstep(0.42, 0.90, f * r.x + iBeat * 0.38);
     float3 shadowCol = float3(0.32, 0.38, 0.48);
-    float3 litCol = float3(0.86, 0.91, 0.98);
+    float3 litCol = float3(0.88, 0.92, 0.99);
     float3 col = mix(shadowCol, litCol, rim);
 
-    // Extra stage flash right at the nozzles on heavy kick hits
-    float nozzleFlash = exp(-yBot * 7.5) * iBeat * nozzleMask * 0.45;
+    // Pressurized nozzle flash on kick hits
+    float nozzleFlash = exp(-yBot * 7.5) * iBeat * nozzleMask * 0.48;
     col += float3(0.95, 0.97, 1.0) * nozzleFlash;
 
-    float alpha = clamp(density * 0.88 + nozzleFlash * 0.5, 0.0, 0.92);
+    float alpha = clamp(density * 0.90 + nozzleFlash * 0.50, 0.0, 0.92);
     return half4(col * alpha, alpha);
 }
 """
@@ -459,6 +463,19 @@ fun Verse(
     val beatDetector = rememberBeatDetector(playing)
     val backdrop = rememberOptionalBackdrop("spiderman_bg")
 
+    // Precompute fast/high-energy lyric sections once (zero per-frame regex/string allocations)
+    val fastLineFlags = remember(vLines) {
+        val whitespace = Regex("\\s+")
+        BooleanArray(vLines.size) { i ->
+            val curr = vLines[i]
+            val next = vLines.getOrNull(i + 1)
+            val spanMs = ((next?.timeMs ?: (curr.timeMs + 3000L)) - curr.timeMs).coerceAtLeast(400L)
+            val words = curr.text.trim().takeIf { it.isNotEmpty() }?.split(whitespace)?.size ?: 1
+            val wps = words / (spanMs / 1000f)
+            spanMs <= 2700L || wps >= 2.2f
+        }
+    }
+
     val smokeShader = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching { RuntimeShader(STAGE_SMOKE_AGSL) }.getOrNull()
@@ -467,23 +484,24 @@ fun Verse(
         }
     }
 
+    val rayPath = remember { Path() }
+
     LaunchedEffect(Unit) {
         onFollowing(true)
     }
 
-    var timeSec by remember { mutableStateOf(0f) }
-    var tiltX by remember { mutableStateOf(0f) }
-    var tiltY by remember { mutableStateOf(0f) }
-    var posMs by remember { mutableStateOf(0L) }
-    var activeIndex by remember { mutableStateOf(-1) }
-
-    // Continuous beat-reactive smoke envelopes (read only in draw phase)
-    var beatImpulse by remember { mutableStateOf(0f) }
-    var smokeCloud by remember { mutableStateOf(0f) }
+    // Primitive state holders for zero-boxing 120fps updates
+    var timeSec by remember { mutableFloatStateOf(0f) }
+    var tiltX by remember { mutableFloatStateOf(0f) }
+    var tiltY by remember { mutableFloatStateOf(0f) }
+    var posMs by remember { mutableLongStateOf(0L) }
+    var activeIndex by remember { mutableIntStateOf(-1) }
+    var beatImpulse by remember { mutableFloatStateOf(0f) }
+    var smokeCloud by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(vLines, playing) {
         var lastNanos = 0L
-        var lastFallbackBeatIndex = -1L
+        var lastFallbackBeatSlot = -1L
 
         while (true) {
             withFrameNanos { now ->
@@ -506,35 +524,25 @@ fun Verse(
                 val idx = findActiveIndex(vLines, current)
                 activeIndex = idx
 
-                // 1. Live audio beat hit (when Visualizer has real signal)
+                // 1. Live audio beat hit (when Visualizer receives real audio)
                 val liveHit = beatDetector.liveHitStrength
                 if (liveHit > 0f) {
                     beatDetector.liveHitStrength = 0f
                     beatImpulse = maxOf(beatImpulse, liveHit.coerceAtMost(1.2f))
                     smokeCloud = (smokeCloud + 0.55f * liveHit).coerceAtMost(1.0f)
-                } else if (playing && !beatDetector.hasRealAudioSignal && idx >= 0) {
-                    // 2. Rhythmic beat-clock fallback during fast/high-energy lyric moments
-                    val curr = vLines.getOrNull(idx)
-                    val next = vLines.getOrNull(idx + 1)
-                    if (curr != null) {
-                        val spanMs = ((next?.timeMs ?: (curr.timeMs + 3000L)) - curr.timeMs).coerceAtLeast(400L)
-                        val words = curr.text.trim().split(Regex("\\s+")).size.coerceAtLeast(1)
-                        val wps = words / (spanMs / 1000f)
-                        val isFastSection = spanMs <= 2700L || wps >= 2.2f
-
-                        if (isFastSection) {
-                            // 124 BPM rhythmic kick grid (~484ms per beat)
-                            val beatSlot = current / 484L
-                            if (beatSlot != lastFallbackBeatIndex) {
-                                lastFallbackBeatIndex = beatSlot
-                                beatImpulse = 1.0f
-                                smokeCloud = (smokeCloud + 0.42f).coerceAtMost(1.0f)
-                            }
+                } else if (playing && !beatDetector.hasRealAudioSignal && idx in fastLineFlags.indices) {
+                    // 2. Automatic rhythmic beat-clock fallback on fast/drop sections if Visualizer is blocked
+                    if (fastLineFlags[idx]) {
+                        val beatSlot = current / 484L
+                        if (beatSlot != lastFallbackBeatSlot) {
+                            lastFallbackBeatSlot = beatSlot
+                            beatImpulse = 1.0f
+                            smokeCloud = (smokeCloud + 0.42f).coerceAtMost(1.0f)
                         }
                     }
                 }
 
-                // Fast snappy decay for beat punch, slow lingering dissipation for billowing smoke
+                // Fast punch decay for beat flash, slow lingering decay for billowing smoke
                 beatImpulse *= exp(-dt * 5.2f)
                 smokeCloud *= exp(-dt * 0.52f)
             }
@@ -626,14 +634,14 @@ fun Verse(
                 val targetX = w * (0.28f + i * 0.30f + sway - tiltX * 0.22f)
                 val halfWidth = w * (0.075f + (i % 2) * 0.03f)
 
-                val path = Path().apply {
-                    moveTo(originX, originY + i * h * 0.06f)
-                    lineTo(targetX - halfWidth, h * 1.1f)
-                    lineTo(targetX + halfWidth, h * 1.1f)
-                    close()
-                }
+                rayPath.reset()
+                rayPath.moveTo(originX, originY + i * h * 0.06f)
+                rayPath.lineTo(targetX - halfWidth, h * 1.1f)
+                rayPath.lineTo(targetX + halfWidth, h * 1.1f)
+                rayPath.close()
+
                 drawPath(
-                    path = path,
+                    path = rayPath,
                     brush = Brush.linearGradient(
                         colors = listOf(
                             Color(0xFFE8EEF8).copy(alpha = 0.055f),
