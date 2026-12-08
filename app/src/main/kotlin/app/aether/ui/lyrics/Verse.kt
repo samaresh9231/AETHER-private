@@ -2,11 +2,13 @@ package app.aether.ui.lyrics
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.graphics.RuntimeShader
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.media.audiofx.Visualizer
+import android.os.Build
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
@@ -51,6 +53,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -65,12 +68,111 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import app.aether.core.lyrics.LyricsLine
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
+
+// AGSL Volumetric Stage Smoke Shader (Domain-Warped 5-Octave FBM)
+// Runs on GPU (Android 13+ / API 33+). Produces real turbulent concert CO2/fog plumes.
+private const val STAGE_SMOKE_AGSL = """
+uniform float2 iResolution;
+uniform float iTime;
+uniform float iBeat;      // 0..1 sharp beat impact
+uniform float iCloud;     // 0..1 lingering billowing smoke density
+uniform float2 iTilt;     // gyro parallax wind
+
+float hash(float2 p) {
+    p = fract(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float noise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash(i);
+    float b = hash(i + float2(1.0, 0.0));
+    float c = hash(i + float2(0.0, 1.0));
+    float d = hash(i + float2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm(float2 p) {
+    float v = 0.0;
+    float a = 0.52;
+    float2x2 rot = float2x2(0.80, 0.60, -0.60, 0.80);
+    for (int i = 0; i < 5; i++) {
+        v += a * noise(p);
+        p = rot * p * 2.05 + float2(1.7, 9.2);
+        a *= 0.5;
+    }
+    return v;
+}
+
+half4 main(float2 fragCoord) {
+    float2 uv = fragCoord / iResolution;
+    // yFromBottom: 0.0 at very bottom edge, 1.0 at top
+    float yBot = 1.0 - uv.y;
+
+    // Early out for upper screen when smoke hasn't reached there
+    float reach = 0.42 + iCloud * 0.48 + iBeat * 0.16;
+    if (yBot > reach + 0.18) {
+        return half4(0.0);
+    }
+
+    float aspect = iResolution.x / max(iResolution.y, 1.0);
+    float2 p = float2((uv.x - 0.5) * aspect, yBot);
+
+    // Gyro wind + upward pressurized rush
+    float riseSpeed = iTime * 0.55 + iBeat * 0.35;
+    p.x -= iTilt.x * 0.18 * (0.2 + yBot);
+    p.y -= riseSpeed;
+
+    // Double domain-warping for hyper-realistic curling eddies
+    float2 q = float2(
+        fbm(p * 2.4 + float2(0.0, iTime * 0.22)),
+        fbm(p * 2.4 + float2(5.2, 1.3 - iTime * 0.18))
+    );
+    float2 r = float2(
+        fbm(p * 3.1 + 3.2 * q + float2(1.7, 9.2 - iTime * 0.30)),
+        fbm(p * 3.1 + 3.2 * q + float2(8.3, 2.8 + iTime * 0.25))
+    );
+    float f = fbm(p * 2.8 + 2.6 * r);
+
+    // 3 pressurized stage nozzles at bottom (left, center, right)
+    float n1 = exp(-pow((uv.x - 0.20) * 3.8, 2.0));
+    float n2 = exp(-pow((uv.x - 0.50) * 3.4, 2.0));
+    float n3 = exp(-pow((uv.x - 0.80) * 3.8, 2.0));
+    float nozzleMask = clamp(0.45 + 0.75 * max(n2, max(n1, n3)), 0.0, 1.2);
+
+    // Vertical falloff: thick at bottom, curling wisps into the lyrics
+    float verticalMask = smoothstep(reach, 0.0, yBot);
+    verticalMask = pow(verticalMask, 1.25);
+
+    // Shape the smoke density
+    float density = smoothstep(0.28, 0.82, f) * verticalMask * nozzleMask;
+    float intensity = clamp(iCloud * 0.85 + iBeat * 0.65, 0.0, 1.35);
+    density *= intensity;
+
+    // Volumetric shading: cool backlit silver-blue core with bright stage-lit rim on beats
+    float rim = smoothstep(0.45, 0.92, f * r.x + iBeat * 0.35);
+    float3 shadowCol = float3(0.32, 0.38, 0.48);
+    float3 litCol = float3(0.86, 0.91, 0.98);
+    float3 col = mix(shadowCol, litCol, rim);
+
+    // Extra stage flash right at the nozzles on heavy kick hits
+    float nozzleFlash = exp(-yBot * 7.5) * iBeat * nozzleMask * 0.45;
+    col += float3(0.95, 0.97, 1.0) * nozzleFlash;
+
+    float alpha = clamp(density * 0.88 + nozzleFlash * 0.5, 0.0, 0.92);
+    return half4(col * alpha, alpha);
+}
+"""
 
 private data class AtmosphericParticle(
     val xFrac: Float,
@@ -80,20 +182,6 @@ private data class AtmosphericParticle(
     val radiusDp: Float,
     val depth: Float,
     val isWarmEmber: Boolean
-)
-
-private class StageSmokePlume(
-    var active: Boolean = false,
-    var xFrac: Float = 0.5f,
-    var yFrac: Float = 1.08f,
-    var vx: Float = 0f,
-    var vy: Float = -0.35f,
-    var age: Float = 0f,
-    var maxAge: Float = 4.2f,
-    var baseRadius: Float = 90f,
-    var phase: Float = 0f,
-    var densityAlpha: Float = 0.42f,
-    var spinDir: Float = 1f
 )
 
 private data class CardSlot(
@@ -141,28 +229,30 @@ private class TiltState {
     @Volatile var y: Float = 0f
 }
 
-private class BassTriggerState {
-    @Volatile var pendingBurstStrength: Float = 0f
-    @Volatile var liveAudioActive: Boolean = false
+private class BeatDetectorState {
+    @Volatile var liveHitStrength: Float = 0f
+    @Volatile var hasRealAudioSignal: Boolean = false
 }
 
 /**
- * Listens to real-time sub-bass/kick FFT energy (20-120 Hz).
- * Tuned to be punchy and responsive on drum beats and drops.
+ * Dual-channel beat detector (Sub-bass FFT flux + Waveform RMS peak).
+ * Detects real drum kicks with a fast 240ms cooldown.
  */
 @Composable
-private fun rememberStageBassDetector(playing: Boolean): BassTriggerState {
-    val state = remember { BassTriggerState() }
+private fun rememberBeatDetector(playing: Boolean): BeatDetectorState {
+    val state = remember { BeatDetectorState() }
 
     DisposableEffect(playing) {
         if (!playing) {
-            state.liveAudioActive = false
+            state.hasRealAudioSignal = false
             return@DisposableEffect onDispose {}
         }
 
         var visualizer: Visualizer? = null
-        var rollingAvg = 0.18f
-        var lastTriggerMs = 0L
+        var prevBass = 0f
+        var rollingBass = 0.12f
+        var rollingWave = 0.12f
+        var lastHitMs = 0L
 
         runCatching {
             val v = Visualizer(0)
@@ -173,7 +263,27 @@ private fun rememberStageBassDetector(playing: Boolean): BassTriggerState {
                         visualizer: Visualizer?,
                         waveform: ByteArray?,
                         samplingRate: Int
-                    ) = Unit
+                    ) {
+                        if (waveform == null || waveform.isEmpty()) return
+                        var energy = 0f
+                        var nonZero = false
+                        for (i in waveform.indices step 2) {
+                            val centered = (waveform[i].toInt() and 0xFF) - 128
+                            if (abs(centered) > 2) nonZero = true
+                            energy += abs(centered)
+                        }
+                        if (!nonZero) return
+                        state.hasRealAudioSignal = true
+
+                        val norm = (energy / (waveform.size * 32f)).coerceIn(0f, 1.5f)
+                        rollingWave = rollingWave * 0.85f + norm * 0.15f
+
+                        val now = System.currentTimeMillis()
+                        if (norm > 0.22f && norm > rollingWave * 1.18f && (now - lastHitMs) > 240L) {
+                            lastHitMs = now
+                            state.liveHitStrength = (norm * 1.25f).coerceIn(0.65f, 1.3f)
+                        }
+                    }
 
                     override fun onFftDataCapture(
                         visualizer: Visualizer?,
@@ -181,28 +291,29 @@ private fun rememberStageBassDetector(playing: Boolean): BassTriggerState {
                         samplingRate: Int
                     ) {
                         if (fft == null || fft.size < 16) return
-                        state.liveAudioActive = true
-
-                        // Sub-bass + punchy kick bins (1..6)
                         var sum = 0f
                         for (bin in 1..6) {
                             val r = fft[bin * 2].toFloat()
                             val i = fft[bin * 2 + 1].toFloat()
                             sum += hypot(r, i)
                         }
-                        val bassEnergy = (sum / (6f * 70f)).coerceIn(0f, 1.8f)
-                        rollingAvg = rollingAvg * 0.88f + bassEnergy * 0.12f
+                        if (sum > 3f) state.hasRealAudioSignal = true
+
+                        val bass = (sum / (6f * 65f)).coerceIn(0f, 1.8f)
+                        val flux = (bass - prevBass).coerceAtLeast(0f)
+                        prevBass = bass
+                        rollingBass = rollingBass * 0.86f + bass * 0.14f
 
                         val now = System.currentTimeMillis()
-                        val isKickOrDrop = bassEnergy > 0.36f && bassEnergy > (rollingAvg * 1.18f)
-                        if (isKickOrDrop && (now - lastTriggerMs) > 650L) {
-                            lastTriggerMs = now
-                            state.pendingBurstStrength = bassEnergy.coerceIn(0.75f, 1.45f)
+                        val isKick = (bass > 0.28f && bass > rollingBass * 1.15f) || flux > 0.22f
+                        if (isKick && (now - lastHitMs) > 240L) {
+                            lastHitMs = now
+                            state.liveHitStrength = (bass + flux).coerceIn(0.75f, 1.4f)
                         }
                     }
                 },
-                Visualizer.getMaxCaptureRate() / 2,
-                false,
+                Visualizer.getMaxCaptureRate(),
+                true,
                 true
             )
             v.enabled = true
@@ -210,7 +321,7 @@ private fun rememberStageBassDetector(playing: Boolean): BassTriggerState {
         }
 
         onDispose {
-            state.liveAudioActive = false
+            state.hasRealAudioSignal = false
             runCatching {
                 visualizer?.enabled = false
                 visualizer?.release()
@@ -345,8 +456,16 @@ fun Verse(
     val vLines = remember(lines) { VLine.of(lines) }
     val density = LocalDensity.current.density
     val tilt = rememberParallaxTilt()
-    val bassDetector = rememberStageBassDetector(playing)
+    val beatDetector = rememberBeatDetector(playing)
     val backdrop = rememberOptionalBackdrop("spiderman_bg")
+
+    val smokeShader = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { RuntimeShader(STAGE_SMOKE_AGSL) }.getOrNull()
+        } else {
+            null
+        }
+    }
 
     LaunchedEffect(Unit) {
         onFollowing(true)
@@ -358,56 +477,14 @@ fun Verse(
     var posMs by remember { mutableStateOf(0L) }
     var activeIndex by remember { mutableStateOf(-1) }
 
-    // Pool of 48 stage smoke plumes for pressurized CO2 / fog blasts
-    val smokePool = remember { List(48) { StageSmokePlume() } }
-    val smokeRng = remember { Random(777) }
-
-    fun spawnStageSmokeBlast(strength: Float) {
-        // 3 bottom stage fog nozzles: left, center, right
-        val nozzles = floatArrayOf(0.20f, 0.50f, 0.80f)
-        var spawned = 0
-        val count = (12 * strength).toInt().coerceIn(9, 16)
-        for (plume in smokePool) {
-            if (!plume.active && spawned < count) {
-                val nozzleX = nozzles[spawned % nozzles.size]
-                plume.active = true
-                plume.xFrac = (nozzleX + (smokeRng.nextFloat() - 0.5f) * 0.14f).coerceIn(0.05f, 0.95f)
-                plume.yFrac = 1.04f + smokeRng.nextFloat() * 0.06f
-                // Fan outward as it shoots up like a real stage CO2/fog jet
-                val spreadFromCenter = (plume.xFrac - nozzleX) * 1.4f
-                plume.vx = spreadFromCenter + (smokeRng.nextFloat() - 0.5f) * 0.14f
-                plume.vy = -(0.38f + smokeRng.nextFloat() * 0.28f) * strength
-                plume.age = 0f
-                plume.maxAge = 3.6f + smokeRng.nextFloat() * 2.4f
-                plume.baseRadius = (65f + smokeRng.nextFloat() * 65f) * density
-                plume.phase = smokeRng.nextFloat() * 6.28f
-                plume.densityAlpha = (0.34f + smokeRng.nextFloat() * 0.22f) * strength.coerceAtMost(1.25f)
-                plume.spinDir = if (smokeRng.nextBoolean()) 1f else -1f
-                spawned++
-            }
-        }
-    }
-
-    // Smart cadence fallback: triggers stage smoke on fast lyric moments when Visualizer isn't active
-    LaunchedEffect(activeIndex, playing) {
-        if (!playing || activeIndex < 0) return@LaunchedEffect
-        if (bassDetector.liveAudioActive) return@LaunchedEffect
-
-        val curr = vLines.getOrNull(activeIndex) ?: return@LaunchedEffect
-        val next = vLines.getOrNull(activeIndex + 1)
-        val durationMs = ((next?.timeMs ?: (curr.timeMs + 3000L)) - curr.timeMs).coerceAtLeast(400L)
-        val wordCount = curr.text.trim().split(Regex("\\s+")).size.coerceAtLeast(1)
-        val wordsPerSec = wordCount / (durationMs / 1000f)
-
-        // Fires on fast moments / rapid-fire drops (like the clip you shared)
-        if (durationMs <= 2600L || wordsPerSec >= 2.4f) {
-            val intensity = (wordsPerSec / 3.0f).coerceIn(0.85f, 1.35f)
-            spawnStageSmokeBlast(intensity)
-        }
-    }
+    // Continuous beat-reactive smoke envelopes (read only in draw phase)
+    var beatImpulse by remember { mutableStateOf(0f) }
+    var smokeCloud by remember { mutableStateOf(0f) }
 
     LaunchedEffect(vLines, playing) {
         var lastNanos = 0L
+        var lastFallbackBeatIndex = -1L
+
         while (true) {
             withFrameNanos { now ->
                 val dt = if (lastNanos != 0L) {
@@ -424,34 +501,42 @@ fun Verse(
                 tiltX += (tilt.x - tiltX) * k
                 tiltY += (tilt.y - tiltY) * k
 
-                // Fire stage smoke blast on live drum/bass hit
-                val burst = bassDetector.pendingBurstStrength
-                if (burst > 0f) {
-                    bassDetector.pendingBurstStrength = 0f
-                    spawnStageSmokeBlast(burst)
-                }
+                val current = positionNow()
+                posMs = current
+                val idx = findActiveIndex(vLines, current)
+                activeIndex = idx
 
-                // Physics: fast pressurized shoot-up, then strong air drag so it billows & hangs
-                for (plume in smokePool) {
-                    if (plume.active) {
-                        plume.age += dt
-                        if (plume.age >= plume.maxAge) {
-                            plume.active = false
-                        } else {
-                            val verticalDrag = exp(-dt * 1.45f)
-                            val horizontalDrag = exp(-dt * 0.9f)
-                            plume.vy = plume.vy * verticalDrag - 0.015f * dt
-                            plume.vx *= horizontalDrag
-                            val curl = sin(timeSec * 1.3f + plume.phase) * 0.032f * plume.spinDir
-                            plume.xFrac += (plume.vx + curl) * dt
-                            plume.yFrac += plume.vy * dt
+                // 1. Live audio beat hit (when Visualizer has real signal)
+                val liveHit = beatDetector.liveHitStrength
+                if (liveHit > 0f) {
+                    beatDetector.liveHitStrength = 0f
+                    beatImpulse = maxOf(beatImpulse, liveHit.coerceAtMost(1.2f))
+                    smokeCloud = (smokeCloud + 0.55f * liveHit).coerceAtMost(1.0f)
+                } else if (playing && !beatDetector.hasRealAudioSignal && idx >= 0) {
+                    // 2. Rhythmic beat-clock fallback during fast/high-energy lyric moments
+                    val curr = vLines.getOrNull(idx)
+                    val next = vLines.getOrNull(idx + 1)
+                    if (curr != null) {
+                        val spanMs = ((next?.timeMs ?: (curr.timeMs + 3000L)) - curr.timeMs).coerceAtLeast(400L)
+                        val words = curr.text.trim().split(Regex("\\s+")).size.coerceAtLeast(1)
+                        val wps = words / (spanMs / 1000f)
+                        val isFastSection = spanMs <= 2700L || wps >= 2.2f
+
+                        if (isFastSection) {
+                            // 124 BPM rhythmic kick grid (~484ms per beat)
+                            val beatSlot = current / 484L
+                            if (beatSlot != lastFallbackBeatIndex) {
+                                lastFallbackBeatIndex = beatSlot
+                                beatImpulse = 1.0f
+                                smokeCloud = (smokeCloud + 0.42f).coerceAtMost(1.0f)
+                            }
                         }
                     }
                 }
 
-                val current = positionNow()
-                posMs = current
-                activeIndex = findActiveIndex(vLines, current)
+                // Fast snappy decay for beat punch, slow lingering dissipation for billowing smoke
+                beatImpulse *= exp(-dt * 5.2f)
+                smokeCloud *= exp(-dt * 0.52f)
             }
         }
     }
@@ -525,7 +610,7 @@ fun Verse(
             )
         }
 
-        // 2. Subtle diagonal god rays (~23% intensity, top-down overhead light ray turned OFF)
+        // 2. Subtle diagonal god rays (~23% intensity, top-down overhead light ray OFF)
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -710,59 +795,37 @@ fun Verse(
             }
         }
 
-        // 6. Concert stage CO2 / fog blasts from bottom on drum beats & fast moments
+        // 6. Hyper-Realistic Volumetric Stage Smoke (AGSL Fluid Shader on Android 13+)
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(25f)
         ) {
-            val w = size.width
-            val h = size.height
-            for (plume in smokePool) {
-                if (!plume.active) continue
-                val life = (plume.age / plume.maxAge).coerceIn(0f, 1f)
-                // Instant punchy stage-jet appearance, smooth billowing dissipation
-                val fadeIn = (life / 0.08f).coerceIn(0f, 1f)
-                val fadeOut = (1f - ((life - 0.18f) / 0.82f).coerceIn(0f, 1f))
-                val alpha = plume.densityAlpha * fadeIn * fadeOut * fadeOut
-                if (alpha <= 0.003f) continue
+            if (smokeCloud <= 0.01f && beatImpulse <= 0.01f) return@Canvas
 
-                val radius = plume.baseRadius * (0.85f + life * 2.35f)
-                val cx = plume.xFrac * w + tiltX * 52f * density
-                val cy = plume.yFrac * h + tiltY * 28f * density
-
-                // Dense backlit stage fog core
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            Color(0xFFE6EDF8).copy(alpha = alpha),
-                            Color(0xFF9AA8BC).copy(alpha = alpha * 0.52f),
-                            Color.Transparent
-                        ),
-                        center = Offset(cx, cy),
-                        radius = radius
-                    ),
-                    radius = radius,
-                    center = Offset(cx, cy),
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && smokeShader != null) {
+                smokeShader.setFloatUniform("iResolution", size.width, size.height)
+                smokeShader.setFloatUniform("iTime", timeSec)
+                smokeShader.setFloatUniform("iBeat", beatImpulse.coerceIn(0f, 1.2f))
+                smokeShader.setFloatUniform("iCloud", smokeCloud.coerceIn(0f, 1.0f))
+                smokeShader.setFloatUniform("iTilt", tiltX, tiltY)
+                drawRect(
+                    brush = ShaderBrush(smokeShader),
                     blendMode = BlendMode.Screen
                 )
-
-                // Turbulent curling secondary wisp
-                val wispOffset = Offset(
-                    x = cx + cos(plume.phase + life * 3.8f * plume.spinDir) * radius * 0.38f,
-                    y = cy - radius * 0.24f
-                )
-                drawCircle(
-                    brush = Brush.radialGradient(
+            } else {
+                // Soft volumetric fog fallback for Android 12 and below
+                val alpha = (smokeCloud * 0.45f + beatImpulse * 0.25f).coerceIn(0f, 0.75f)
+                drawRect(
+                    brush = Brush.verticalGradient(
                         colors = listOf(
-                            Color(0xFFFFFFFF).copy(alpha = alpha * 0.65f),
-                            Color.Transparent
+                            Color.Transparent,
+                            Color(0xFF9FB0C8).copy(alpha = alpha * 0.35f),
+                            Color(0xFFE4ECF7).copy(alpha = alpha)
                         ),
-                        center = wispOffset,
-                        radius = radius * 0.68f
+                        startY = size.height * (0.45f - smokeCloud * 0.25f),
+                        endY = size.height
                     ),
-                    radius = radius * 0.68f,
-                    center = wispOffset,
                     blendMode = BlendMode.Screen
                 )
             }
