@@ -132,7 +132,7 @@ internal fun ContinuousLine(
                 first = false
 
                 // Determine active musical gap/phrasing state for Macro-to-Tapestry camera zoom.
-                val gapType = currentGapType(script, at)
+                val gapType = currentGapType(script, at.toLong())
                 val speedBoost = (abs(playhead.velocity).toFloat() * 0.045f).coerceIn(0f, 0.09f)
 
                 val targetZoom = when {
@@ -152,7 +152,7 @@ internal fun ContinuousLine(
                     else -> 0.065f
                 }
 
-                // Spring-back drag tilt when released + subtle organic spatial hover while playing.
+                // Spring-back drag tilt when released + gentle organic spatial hover while playing.
                 if (!isDragging) {
                     val returnAlpha = 1f - exp(-9.5f * dtSec)
                     dragTiltX += (0f - dragTiltX) * returnAlpha
