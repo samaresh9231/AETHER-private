@@ -4,19 +4,18 @@ package app.aether.ui.lyrics.line
 
 import android.graphics.BlurMaskFilter
 import android.graphics.Paint as AndroidPaint
+import android.graphics.Path as AndroidPath
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
-import kotlin.math.min
 
 /**
  * Visual configuration for drawing an [InkPath] in [LinePainter].
@@ -58,13 +57,13 @@ internal data class LineVisualState(
  * Renders an [InkPath] with spatial 3D parallax offset, multi-pass nib glow, and beat-reactive
  * stroke thickness.
  *
- * Designed for low overhead in Compose `DrawScope`: reuses a single [Path] instance across glow
- * strokes and avoids per-frame collection allocations.
+ * Designed for low overhead in Compose `DrawScope`: reuses a single [AndroidPath] instance across
+ * glow strokes and avoids per-frame collection allocations.
  */
 internal class LinePainter(
     private val style: LinePaintStyle = LinePaintStyle(),
 ) {
-    private val scratchPath = Path()
+    private val scratchPath = AndroidPath()
     private val glowPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
         isDither = true
         this.style = AndroidPaint.Style.STROKE
@@ -216,7 +215,7 @@ internal class LinePainter(
             }
 
             if (added >= 2) {
-                canvas.drawPath(scratchPath.asAndroidPath(), glowPaint)
+                canvas.drawPath(scratchPath, glowPaint)
             }
         }
     }
@@ -297,10 +296,15 @@ internal class LinePainter(
         beat: Float,
         fade: Float,
     ) {
-        val tipX = baseX + path.xAt(tau) * emPx
-        val tipY = baseY + path.yAt(tau) * emPx
-        val tx = path.tangentXAt(tau)
-        val ty = path.tangentYAt(tau)
+        val rawX = path.xAt(tau)
+        val rawY = path.yAt(tau)
+        val tipX = baseX + rawX * emPx
+        val tipY = baseY + rawY * emPx
+
+        val prevTau = (tau - 0.02f).coerceAtLeast(0f)
+        val dx = rawX - path.xAt(prevTau)
+        val dy = rawY - path.yAt(prevTau)
+        val dirLen = hypot(dx, dy)
 
         val coreRadius = max(2f, (style.letterWidthEm * 0.65f + beat * 0.025f) * emPx)
         val haloRadius = coreRadius * (2.2f + beat * 0.9f)
@@ -320,8 +324,9 @@ internal class LinePainter(
         )
 
         // Subtle directional streak along travel vector for high-speed pen motion.
-        val speed = hypot(tx, ty)
-        if (speed > 0.01f) {
+        if (dirLen > 0.0005f) {
+            val tx = dx / dirLen
+            val ty = dy / dirLen
             val tailLen = coreRadius * (1.4f + beat * 1.1f)
             drawScope.drawLine(
                 color = style.nibCoreColor.copy(alpha = (0.55f * fade).coerceIn(0f, 1f)),
@@ -377,7 +382,7 @@ internal class LinePainter(
         drawScope.drawRect(
             color = color,
             topLeft = Offset(left, top),
-            size = androidx.compose.ui.geometry.Size(width, height),
+            size = Size(width, height),
             style = Stroke(width = 1f),
         )
     }
