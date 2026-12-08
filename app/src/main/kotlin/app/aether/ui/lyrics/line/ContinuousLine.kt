@@ -5,26 +5,37 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Typeface
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import app.aether.core.designsystem.glass.LocalReduceMotion
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -38,8 +49,11 @@ import kotlinx.coroutines.withContext
  * to the new place, never a new drawing. It's prepared off the main thread for each song and display
  * shape; each frame only maps the position to a cursor and draws what's prepared. Time comes from a
  * [LyricClock]: the display's own frame times, leaning onto [positionNow], so the pen moves the same
- * distance every frame. PODIUM's swell with the bass isn't here: it needs a meter in the audio's path.
- * Music never depends on this: it reads the position, nothing else.
+ * distance every frame.
+ *
+ * Enhanced with spatial 3D tilt parallax (interactive drag + subtle ambient float), Macro-to-Tapestry
+ * dynamic camera zoom driven by [GapType] and playhead velocity, atmospheric depth lighting, and
+ * bidirectional section pre-warming.
  */
 @Composable
 internal fun ContinuousLine(
@@ -67,7 +81,13 @@ internal fun ContinuousLine(
         val composition by produceState<LineComposition?>(null, script, trackKey, shape) {
             value = null
             value = withContext(Dispatchers.Default) {
-                LineComposition(script, LineComposition.seedOf(trackKey), shape, { cp -> LineHand.glyph(cp) ?: outlines.glyph(cp) }, outlines::word)
+                LineComposition(
+                    script,
+                    LineComposition.seedOf(trackKey),
+                    shape,
+                    { cp -> LineHand.glyph(cp) ?: outlines.glyph(cp) },
+                    outlines::word,
+                )
             }
         }
         val current = composition ?: return@BoxWithConstraints
@@ -75,38 +95,194 @@ internal fun ContinuousLine(
         val frame = remember(current) { LineFrame() }
         val playhead = remember(current) { LinePlayhead() }
         val clock = remember(current) { LyricClock() }
+
         var tick by remember { mutableLongStateOf(0L) }
+        var dragTiltX by remember { mutableFloatStateOf(0f) }
+        var dragTiltY by remember { mutableFloatStateOf(0f) }
+        var isDragging by remember { mutableStateOf(false) }
+
+        var stageTiltX by remember { mutableFloatStateOf(0f) }
+        var stageTiltY by remember { mutableFloatStateOf(0f) }
+        var cameraZoom by remember { mutableFloatStateOf(1f) }
+        var ambientGlow by remember { mutableFloatStateOf(0.08f) }
+
         val isAdvancing by rememberUpdatedState(advancing)
         val isReduced by rememberUpdatedState(reduced)
         val position by rememberUpdatedState(positionNow)
+
         LaunchedEffect(current) {
             var first = true
             var prepared = -1
+            var lastNanos = 0L
+
+            // Pre-warm the opening section immediately off the main thread for zero first-frame hitch.
+            if (current.sections.isNotEmpty()) {
+                launch(Dispatchers.Default) { painter.prepare(current.geometry(0).path) }
+            }
+
             while (isActive) {
                 val nanos = withFrameNanos { it }
+                val dtSec = if (lastNanos == 0L) 0.016f else ((nanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                lastNanos = nanos
+
                 val at = clock.update(nanos, position(), isAdvancing)
                 // A seek is what the clock couldn't explain by time passing.
                 playhead.update(current.cursorAt(at), nanos / 1_000_000, clock.jumped && !first, isReduced)
                 current.frameAt(playhead.shown, isReduced, frame)
                 first = false
+
+                // Determine active musical gap/phrasing state for Macro-to-Tapestry camera zoom.
+                val gapType = currentGapType(script, at)
+                val speedBoost = (abs(playhead.velocity).toFloat() * 0.045f).coerceIn(0f, 0.09f)
+
+                val targetZoom = when {
+                    isReduced -> 1f
+                    playhead.travelling -> (0.93f - speedBoost).coerceAtLeast(0.84f)
+                    gapType == GapType.INSTRUMENTAL -> 0.90f
+                    gapType == GapType.PAUSE -> 0.97f
+                    isAdvancing -> 1.035f
+                    else -> 1f
+                }
+
+                val targetGlow = when {
+                    isReduced -> 0.07f
+                    playhead.travelling -> 0.14f
+                    gapType == GapType.INSTRUMENTAL -> 0.12f
+                    isAdvancing -> 0.095f
+                    else -> 0.065f
+                }
+
+                // Spring-back drag tilt when released + subtle organic spatial hover while playing.
+                if (!isDragging) {
+                    val returnAlpha = 1f - exp(-9.5f * dtSec)
+                    dragTiltX += (0f - dragTiltX) * returnAlpha
+                    dragTiltY += (0f - dragTiltY) * returnAlpha
+                    if (abs(dragTiltX) < 0.001f) dragTiltX = 0f
+                    if (abs(dragTiltY) < 0.001f) dragTiltY = 0f
+                }
+
+                val timeSec = nanos / 1_000_000_000.0
+                val idleHoverX = if (!isReduced && isAdvancing && !isDragging) (sin(timeSec * 0.55) * 0.16).toFloat() else 0f
+                val idleHoverY = if (!isReduced && isAdvancing && !isDragging) (sin(timeSec * 0.42 + 1.1) * 0.12).toFloat() else 0f
+
+                val desiredTiltX = if (isReduced) 0f else (dragTiltX + idleHoverX).coerceIn(-1f, 1f)
+                val desiredTiltY = if (isReduced) 0f else (dragTiltY + idleHoverY).coerceIn(-1f, 1f)
+
+                val cameraAlpha = if (isReduced) 1f else 1f - exp(-7.5f * dtSec)
+                val tiltAlpha = if (isReduced) 1f else 1f - exp(-14f * dtSec)
+
+                cameraZoom += (targetZoom - cameraZoom) * cameraAlpha
+                ambientGlow += (targetGlow - ambientGlow) * cameraAlpha
+                stageTiltX += (desiredTiltX - stageTiltX) * tiltAlpha
+                stageTiltY += (desiredTiltY - stageTiltY) * tiltAlpha
+
                 tick++
-                // Prepare the next sections' routes and their paths before the pen reaches them (once per section).
+
+                // Prepare adjacent sections (ahead and behind) before the pen reaches them.
                 if (frame.section != prepared) {
                     prepared = frame.section
-                    val next = prepared + 1..minOf(prepared + 2, current.sections.lastIndex)
-                    launch(Dispatchers.Default) { for (i in next) painter.prepare(current.geometry(i).path) }
+                    val lo = (prepared - 1).coerceAtLeast(0)
+                    val hi = (prepared + 2).coerceAtMost(current.sections.lastIndex)
+                    if (lo <= hi) {
+                        launch(Dispatchers.Default) {
+                            for (i in lo..hi) painter.prepare(current.geometry(i).path)
+                        }
+                    }
                 }
-                // Paused and still: look for a seek a few times a second instead of every frame.
-                if (!isAdvancing && !playhead.travelling) delay(PAUSED_POLL_MS)
+
+                val cameraSettled = abs(cameraZoom - targetZoom) < 0.001f &&
+                    abs(stageTiltX - desiredTiltX) < 0.001f &&
+                    abs(stageTiltY - desiredTiltY) < 0.001f
+
+                // Paused and settled: poll gently for seeks instead of spinning at full refresh rate.
+                if (!isAdvancing && !playhead.travelling && !isDragging && cameraSettled) {
+                    lastNanos = 0L
+                    delay(PAUSED_POLL_MS)
+                }
             }
         }
-        Canvas(Modifier.fillMaxSize()) {
+
+        Canvas(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    if (!reduced) {
+                        cameraDistance = 14f * density
+                        rotationY = stageTiltX * 7.5f
+                        rotationX = -stageTiltY * 5.5f
+                        scaleX = cameraZoom
+                        scaleY = cameraZoom
+                        translationX = -stageTiltX * 10f * density
+                        translationY = -stageTiltY * 8f * density
+                    }
+                }
+                .pointerInput(current, reduced) {
+                    if (reduced) return@pointerInput
+                    detectDragGestures(
+                        onDragStart = { isDragging = true },
+                        onDragEnd = { isDragging = false },
+                        onDragCancel = { isDragging = false },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            val spanX = (size.width * 0.35f).coerceAtLeast(1f)
+                            val spanY = (size.height * 0.35f).coerceAtLeast(1f)
+                            dragTiltX = (dragTiltX + dragAmount.x / spanX).coerceIn(-1f, 1f)
+                            dragTiltY = (dragTiltY + dragAmount.y / spanY).coerceIn(-1f, 1f)
+                        },
+                    )
+                },
+        ) {
             @Suppress("UNUSED_EXPRESSION")
             tick // read in the draw phase: a new frame redraws without recomposing
             drawRect(LineInk.Paper)
+
+            if (size.width > 0f && size.height > 0f) {
+                val maxDim = maxOf(size.width, size.height)
+                val lightCenter = Offset(
+                    x = size.width * (0.5f + stageTiltX * 0.14f),
+                    y = size.height * (0.48f + stageTiltY * 0.14f),
+                )
+
+                // Soft atmospheric studio backlight behind the ink so white calligraphy floats with depth.
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFF9EC5FF).copy(alpha = ambientGlow),
+                            Color(0xFF4A6FA5).copy(alpha = ambientGlow * 0.35f),
+                            Color.Transparent,
+                        ),
+                        center = lightCenter,
+                        radius = maxDim * 0.72f,
+                    ),
+                )
+            }
+
             drawIntoCanvas { painter.draw(it.nativeCanvas, size.width, size.height, current, frame, reduced) }
+
+            if (size.width > 0f && size.height > 0f) {
+                val maxDim = maxOf(size.width, size.height)
+                // Subtle optical vignette to frame the 3D tilted stage cleanly.
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            Color.Black.copy(alpha = 0.38f),
+                        ),
+                        center = Offset(size.width * 0.5f, size.height * 0.5f),
+                        radius = maxDim * 0.85f,
+                    ),
+                )
+            }
         }
     }
+}
+
+private fun currentGapType(script: LineScript, atMs: Long): GapType {
+    if (script.phrases.isEmpty()) return GapType.INSTRUMENTAL
+    val idx = script.phraseIndexAt(atMs)
+    if (idx < 0) return GapType.INSTRUMENTAL
+    val phrase = script.phrases[idx]
+    return if (atMs > phrase.endMs) script.gapTypeAfter(idx) else GapType.BREATH
 }
 
 /**
@@ -156,7 +332,11 @@ internal class OutlineGlyphs {
         // Joined letters overlap: as one outline, the pen doesn't draw the seams between them.
         val whole = Path()
         val traced = contours(if (whole.op(path, Path.Op.UNION)) whole else path, slant = 0f)
-        val ordered = if (LinePhraseSetter.isRightToLeft(word)) traced.sortedByDescending { edge(it, right = true) } else traced.sortedBy { edge(it, right = false) }
+        val ordered = if (LinePhraseSetter.isRightToLeft(word)) {
+            traced.sortedByDescending { edge(it, right = true) }
+        } else {
+            traced.sortedBy { edge(it, right = false) }
+        }
         return Glyph.traced(ordered, (paint.measureText(word) / 100f).coerceAtLeast(0.2f))
     }
 
