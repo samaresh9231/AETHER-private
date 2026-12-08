@@ -39,7 +39,6 @@ import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -52,8 +51,7 @@ import kotlinx.coroutines.withContext
  * distance every frame.
  *
  * Enhanced with spatial 3D tilt parallax (interactive drag + subtle ambient float), Macro-to-Tapestry
- * dynamic camera zoom driven by [GapType] and playhead velocity, atmospheric depth lighting, and
- * bidirectional section pre-warming.
+ * dynamic camera zoom driven by [GapType] and playhead velocity, and atmospheric depth lighting.
  */
 @Composable
 internal fun ContinuousLine(
@@ -112,13 +110,7 @@ internal fun ContinuousLine(
 
         LaunchedEffect(current) {
             var first = true
-            var prepared = -1
             var lastNanos = 0L
-
-            // Pre-warm the opening section immediately off the main thread for zero first-frame hitch.
-            if (current.sections.isNotEmpty()) {
-                launch(Dispatchers.Default) { painter.prepare(current.geometry(0).path) }
-            }
 
             while (isActive) {
                 val nanos = withFrameNanos { it }
@@ -177,18 +169,6 @@ internal fun ContinuousLine(
                 stageTiltY += (desiredTiltY - stageTiltY) * tiltAlpha
 
                 tick++
-
-                // Prepare adjacent sections (ahead and behind) before the pen reaches them.
-                if (frame.section != prepared) {
-                    prepared = frame.section
-                    val lo = (prepared - 1).coerceAtLeast(0)
-                    val hi = (prepared + 2).coerceAtMost(current.sections.lastIndex)
-                    if (lo <= hi) {
-                        launch(Dispatchers.Default) {
-                            for (i in lo..hi) painter.prepare(current.geometry(i).path)
-                        }
-                    }
-                }
 
                 val cameraSettled = abs(cameraZoom - targetZoom) < 0.001f &&
                     abs(stageTiltX - desiredTiltX) < 0.001f &&
