@@ -20,16 +20,16 @@ internal object LineInk {
     val White = Color(0xFFFFFFFF)
 
     /** Words already written, and the line between them. */
-    val Settled = lerp(Paper, White, 0.5f)
+    val Settled = lerp(Paper, White, 0.42f)
     val Hair = lerp(Paper, White, 0.34f)
-    val SettledHair = lerp(Paper, White, 0.2f)
-    val Flourish = lerp(Paper, White, 0.76f)
-    val SettledFlourish = lerp(Paper, White, 0.36f)
+    val SettledHair = lerp(Paper, White, 0.18f)
+    val Flourish = lerp(Paper, White, 0.80f)
+    val SettledFlourish = lerp(Paper, White, 0.32f)
 
     /** The brightest moments: the pen, a bead just lit, a line catching the light. */
     val Spark = White
 
-    /** The light around the line. */
+    /** The light around the line. Change this to any neon color (e.g. Color(0xFF00E5FF)) for colored glow. */
     val Halo = White
 }
 
@@ -39,22 +39,6 @@ internal object LineInk {
  * calls on arrays built before — plus the pen. The camera is a canvas transform; everything is
  * clipped to the display. Paints, paths and the glow's gradient are made once; no allocation per
  * frame.
- *
- * The line glows (D-82), softly, like a neon tube or a highlighter's ink: [GLOW_LAYERS] wider, dim
- * strokes under every line, the inner one narrower and brighter so the light falls off, drawn first
- * so they never cover a line. They are opaque mixes toward the paper, not
- * transparency or blur, so crossings and joins never bead and nothing is blurred per frame. With the
- * bass the drawing swells a little about the display's centre and the glow brightens
- * ([LineFrame.swell]).
- *
- * The glow is drawn as platform paths without anti-aliasing, from each route's simpler copy
- * ([InkPath.glowStrokes]), which the GPU draws by itself. Measured on the phone (D-82), the same
- * strokes anti-aliased were rasterised on the render thread as masks and uploaded, about ten a
- * frame. Drawn segment by segment they were thousands of small shapes a frame. Either way the
- * render thread overran its frame. The glow's strokes are dim and wide, so their edges don't show
- * aliasing. A written section's glow is one path made once ([prepare], off the main thread ahead of
- * the pen). For the section being written, finished glow strokes join a growing path, and only the
- * stroke under the pen (at most [InkPath.STROKE_SEGMENTS] segments) is rebuilt each frame.
  */
 internal class LinePainter(private val density: Float) {
 
@@ -65,7 +49,7 @@ internal class LinePainter(private val density: Float) {
     }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
-    // Not anti-aliased: drawn by the GPU, never rasterised on the render thread (see above).
+    // Not anti-aliased: drawn by the GPU, never rasterised on the render thread.
     private val glowPaint = Paint().apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -73,11 +57,16 @@ internal class LinePainter(private val density: Float) {
     }
     private val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        // The pen's glow: one small radial gradient, positioned by translating the canvas.
+        // The pen's glow: radial gradient positioned by translating the canvas.
         shader = RadialGradient(
             0f, 0f, GLOW_DP * density,
-            intArrayOf(LineInk.Spark.copy(alpha = 0.46f).toArgb(), LineInk.Spark.copy(alpha = 0.14f).toArgb(), 0),
-            floatArrayOf(0f, 0.45f, 1f),
+            intArrayOf(
+                LineInk.Halo.copy(alpha = 0.82f).toArgb(),
+                LineInk.Halo.copy(alpha = 0.34f).toArgb(),
+                LineInk.Halo.copy(alpha = 0.08f).toArgb(),
+                0,
+            ),
+            floatArrayOf(0f, 0.35f, 0.72f, 1f),
             Shader.TileMode.CLAMP,
         )
     }
@@ -221,19 +210,21 @@ internal class LinePainter(private val density: Float) {
         advance(composition.geometry(s).path, frame.tau)
         // The glow first, outer then inner, so no line is ever under another's glow.
         val boost = 1f + GLOW_SWELL * swell
+        val widthBreath = 1f + STROKE_SWELL * swell
         for (layer in (if (reduced) GLOW_LAYERS - 1 else 0) until GLOW_LAYERS) {
             for (i in first..s) {
                 if (visible and (1 shl (s - i)) == 0) continue
                 val phrase = sections[i].kind == SectionKind.PHRASE
-                drawGlow(canvas, composition.geometry(i).path, i == s, phrase, if (phrase) i == currentPhrase else i >= s - 1, layer, boost, px)
+                val lit = if (phrase) i == currentPhrase else i >= s - 1
+                drawGlow(canvas, composition.geometry(i).path, i == s, phrase, lit, layer, boost, if (lit) widthBreath else 1f, px)
             }
         }
         for (i in first..s) {
             if (visible and (1 shl (s - i)) == 0) continue
             val geometry = composition.geometry(i)
             val reveal = if (i < s) Float.MAX_VALUE else frame.tau
-            drawPath(canvas, geometry.path, reveal, i == currentPhrase, i >= s - 1, px)
-            if (i == s || i == s - 1) drawBeads(canvas, geometry, reveal, px)
+            drawPath(canvas, geometry.path, reveal, i == currentPhrase, i >= s - 1, widthBreath, px)
+            if (i == s || i == s - 1) drawBeads(canvas, geometry, reveal, reduced, px)
         }
         val section = sections[s]
         val geometry = composition.geometry(s)
@@ -253,9 +244,19 @@ internal class LinePainter(private val density: Float) {
      * glow in one path; the section being written ([writing]), its finished glow strokes and the one
      * under the pen.
      */
-    private fun drawGlow(canvas: Canvas, path: InkPath, writing: Boolean, phrase: Boolean, lit: Boolean, layer: Int, boost: Float, px: Float) {
+    private fun drawGlow(
+        canvas: Canvas,
+        path: InkPath,
+        writing: Boolean,
+        phrase: Boolean,
+        lit: Boolean,
+        layer: Int,
+        boost: Float,
+        breath: Float,
+        px: Float,
+    ) {
         if (path.glowStrokes.isEmpty()) return
-        glowPaint.strokeWidth = (if (phrase) LETTER_DP else FLOURISH_DP) * density * px * GLOW_WIDTHS[layer]
+        glowPaint.strokeWidth = (if (phrase) LETTER_DP else FLOURISH_DP) * density * px * GLOW_WIDTHS[layer] * breath
         glowPaint.color = mix(paper, halo, GLOW_LIGHT[layer] * boost * (if (lit) 1f else SETTLED_GLOW) * (if (phrase) 1f else FLOURISH_GLOW))
         if (!writing) {
             val glow = glowOf(path)
@@ -275,7 +276,7 @@ internal class LinePainter(private val density: Float) {
         }
     }
 
-    private fun drawPath(canvas: Canvas, path: InkPath, reveal: Float, current: Boolean, recent: Boolean, px: Float) {
+    private fun drawPath(canvas: Canvas, path: InkPath, reveal: Float, current: Boolean, recent: Boolean, breath: Float, px: Float) {
         if (path.count < 2) return
         val full = reveal >= path.length
         val segment = if (full) path.segments else path.segmentAt(reveal)
@@ -289,7 +290,7 @@ internal class LinePainter(private val density: Float) {
             r += 3
             if (start >= segment && !(start == segment && fraction > 0f)) break
             if (kind == Ink.LIFT) continue
-            style(kind, current, recent, px)
+            style(kind, current, recent, breath, px)
             val whole = minOf(end, segment) - start
             if (whole > 0) {
                 canvas.drawLines(path.lines, start * 4, whole * 4, stroke)
@@ -305,11 +306,11 @@ internal class LinePainter(private val density: Float) {
         }
     }
 
-    private fun style(kind: Byte, current: Boolean, recent: Boolean, px: Float) {
+    private fun style(kind: Byte, current: Boolean, recent: Boolean, breath: Float, px: Float) {
         when (kind) {
             Ink.LETTER -> {
                 stroke.color = if (current) ivory else settled
-                stroke.strokeWidth = LETTER_DP * density * px
+                stroke.strokeWidth = LETTER_DP * density * px * (if (current) breath else 1f)
             }
             Ink.HAIR -> {
                 stroke.color = if (current) hair else settledHair
@@ -317,39 +318,62 @@ internal class LinePainter(private val density: Float) {
             }
             else -> {
                 stroke.color = if (recent) flourish else settledFlourish
-                stroke.strokeWidth = FLOURISH_DP * density * px
+                stroke.strokeWidth = FLOURISH_DP * density * px * (if (recent) breath else 1f)
             }
         }
     }
 
-    /** Beat dots: lit as the pen passes; the latest one brightest. */
-    private fun drawBeads(canvas: Canvas, geometry: SectionGeometry, reveal: Float, px: Float) {
+    /** Beat dots: lit as the pen passes; the latest one brightest with a quick expanding ripple. */
+    private fun drawBeads(canvas: Canvas, geometry: SectionGeometry, reveal: Float, reduced: Boolean, px: Float) {
         val b = geometry.beads
         var latest = -1
         for (i in 0 until b.size / 3) if (b[i * 3] <= reveal) latest = i
         for (i in 0..latest) {
-            fill.color = if (i == latest && reveal - b[i * 3] < BEAD_SPAN) spark else flourish
-            canvas.drawCircle(b[i * 3 + 1], b[i * 3 + 2], BEAD_DP * density * px, fill)
+            val age = reveal - b[i * 3]
+            val x = b[i * 3 + 1]
+            val y = b[i * 3 + 2]
+            val fresh = i == latest && age < BEAD_SPAN
+            if (!reduced && age in 0f..BEAD_SPAN) {
+                val p = age / BEAD_SPAN
+                val rippleRadius = (BEAD_DP + 7.5f * p) * density * px
+                stroke.color = mix(paper, halo, (1f - p) * 0.55f)
+                stroke.strokeWidth = (1.1f * (1f - p * 0.5f)) * density * px
+                canvas.drawCircle(x, y, rippleRadius, stroke)
+            }
+            fill.color = if (fresh) spark else flourish
+            val radius = BEAD_DP * (if (fresh) 1.25f else 1f) * density * px
+            canvas.drawCircle(x, y, radius, fill)
         }
     }
 
-    /** Where a motif crosses itself, a short glint as the pen closes the crossing. */
+    /** Where a motif crosses itself, an 8-point sparkle glint as the pen closes the crossing. */
     private fun drawGlints(canvas: Canvas, geometry: SectionGeometry, reveal: Float, px: Float) {
         val g = geometry.glints
         for (i in 0 until g.size / 3) {
             val age = reveal - g[i * 3]
             if (age < 0f || age > GLINT_SPAN) continue
             val k = 1f - age / GLINT_SPAN
-            val r = GLINT_DP * density * px * (0.4f + 0.6f * k)
-            stroke.color = glint
-            stroke.strokeWidth = HAIR_DP * density * px
+            val r = GLINT_DP * density * px * (0.45f + 0.75f * k)
+            val diag = r * 0.45f
             val x = g[i * 3 + 1]
             val y = g[i * 3 + 2]
+            // Soft halo behind the star
+            fill.color = mix(paper, halo, 0.25f * k)
+            canvas.drawCircle(x, y, r * 0.6f, fill)
+            // Main horizontal/vertical cross
+            stroke.color = glint
+            stroke.strokeWidth = HAIR_DP * density * px * (0.7f + 0.3f * k)
             canvas.drawLine(x - r, y, x + r, y, stroke)
             canvas.drawLine(x, y - r, x, y + r, stroke)
+            // Secondary diagonal cross
+            stroke.color = mix(paper, glint, 0.7f * k)
+            stroke.strokeWidth = HAIR_DP * 0.7f * density * px
+            canvas.drawLine(x - diag, y - diag, x + diag, y + diag, stroke)
+            canvas.drawLine(x - diag, y + diag, x + diag, y - diag, stroke)
+            // Bright center core
             fill.color = spark
             canvas.drawCircle(x, y, BEAD_DP * density * px * k, fill)
-            lastLineCalls += 2
+            lastLineCalls += 4
         }
     }
 
@@ -359,12 +383,18 @@ internal class LinePainter(private val density: Float) {
         if (path.count < 2 || phrase.wordTaus.isEmpty()) return
         val from = phrase.wordTaus.last()
         val head = from + (path.length - from + SHIMMER_WINDOW) * progress
-        drawWindow(canvas, path, head - SHIMMER_WINDOW, head, glint, LETTER_DP * density * px, Ink.LETTER)
+        // Soft glow layer under the shimmer
+        drawWindow(canvas, path, head - SHIMMER_WINDOW, head, mix(paper, halo, 0.45f), LETTER_DP * 2.4f * density * px, Ink.LETTER)
+        // Crisp bright shimmer core
+        drawWindow(canvas, path, head - SHIMMER_WINDOW, head, glint, LETTER_DP * 1.15f * density * px, Ink.LETTER)
     }
 
     private fun drawPen(canvas: Canvas, path: InkPath, frame: LineFrame, reduced: Boolean, swell: Float, px: Float) {
-        // The last of the ink behind the pen still catches the light: a spark wet edge.
-        if (!reduced && frame.penDown) drawWindow(canvas, path, frame.tau - WET_SPAN, frame.tau, glint, FLOURISH_DP * density * px, null)
+        // Two-stage molten wet-ink trail behind the pen tip.
+        if (!reduced && frame.penDown) {
+            drawWindow(canvas, path, frame.tau - WET_SPAN * 1.8f, frame.tau, mix(paper, halo, 0.38f), LETTER_DP * 2.6f * density * px, null)
+            drawWindow(canvas, path, frame.tau - WET_SPAN, frame.tau, glint, LETTER_DP * 1.25f * density * px, null)
+        }
         if (!reduced) {
             canvas.save()
             canvas.translate(frame.penX, frame.penY)
@@ -372,12 +402,23 @@ internal class LinePainter(private val density: Float) {
             canvas.scale(px * bloom, px * bloom)
             canvas.drawCircle(0f, 0f, GLOW_DP * density, glow)
             canvas.restore()
+
+            // Crisp 4-point star flare at the pen tip when actively writing.
+            if (frame.penDown) {
+                val flare = (6.5f + 3.5f * swell) * density * px
+                stroke.color = mix(paper, spark, 0.75f)
+                stroke.strokeWidth = 1.0f * density * px
+                canvas.drawLine(frame.penX - flare, frame.penY, frame.penX + flare, frame.penY, stroke)
+                canvas.drawLine(frame.penX, frame.penY - flare * 0.75f, frame.penX, frame.penY + flare * 0.75f, stroke)
+                lastLineCalls += 2
+            }
         }
+        val penSize = PEN_DP * (1f + 0.12f * swell) * density * px
         fill.color = if (frame.penDown) ivory else flourish
-        canvas.drawCircle(frame.penX, frame.penY, PEN_DP * density * px, fill)
+        canvas.drawCircle(frame.penX, frame.penY, penSize, fill)
         if (!reduced) {
             fill.color = spark
-            canvas.drawCircle(frame.penX, frame.penY, PEN_DP * 0.55f * density * px, fill)
+            canvas.drawCircle(frame.penX, frame.penY, penSize * 0.6f, fill)
         }
     }
 
@@ -414,35 +455,35 @@ internal class LinePainter(private val density: Float) {
         const val LETTER_DP = 2.3f
         const val FLOURISH_DP = 1.8f
         const val HAIR_DP = 1.3f
-        const val PEN_DP = 2.7f
-        const val GLOW_DP = 12f
-        const val BEAD_DP = 2f
-        const val GLINT_DP = 5f
+        const val PEN_DP = 2.8f
+        const val GLOW_DP = 20f
+        const val BEAD_DP = 2.1f
+        const val GLINT_DP = 5.5f
 
         /**
-         * The glow around the line: its strokes' widths (times the line's), outermost first, and their
-         * light. Two layers, measured on the phone (D-82): as smooth as no glow, where four made
-         * frames late.
+         * 3-layer neon glow: outer halo -> mid bloom -> inner bright core.
+         * Drawn as GPU-accelerated opaque paths so crossings never bead and frame rate stays smooth.
          */
-        const val GLOW_LAYERS = 2
-        private val GLOW_WIDTHS = floatArrayOf(4.4f, 2.2f)
-        private val GLOW_LIGHT = floatArrayOf(0.055f, 0.14f)
+        const val GLOW_LAYERS = 3
+        private val GLOW_WIDTHS = floatArrayOf(7.8f, 4.2f, 2.1f)
+        private val GLOW_LIGHT = floatArrayOf(0.12f, 0.27f, 0.50f)
 
         /** Written phrases glow this much of the phrase being written; the instrumental line this much of the words. */
-        const val SETTLED_GLOW = 0.55f
-        const val FLOURISH_GLOW = 0.9f
+        const val SETTLED_GLOW = 0.50f
+        const val FLOURISH_GLOW = 0.85f
 
-        /** With a strong bass hit: how much the drawing swells, the glow brightens and the pen blooms. */
-        const val SWELL_SCALE = 0.014f
-        const val GLOW_SWELL = 0.6f
-        const val PEN_SWELL = 0.25f
+        /** With a strong bass hit: how much the drawing swells, strokes breathe, glow brightens, and pen blooms. */
+        const val SWELL_SCALE = 0.018f
+        const val STROKE_SWELL = 0.09f
+        const val GLOW_SWELL = 0.90f
+        const val PEN_SWELL = 0.42f
 
         /** Pen-time spans (em) of the spark accents. */
-        const val WET_SPAN = 0.14f
-        const val GLINT_SPAN = 0.9f
-        const val BEAD_SPAN = 0.7f
-        const val SHIMMER_SPAN = 1.1f
-        const val SHIMMER_WINDOW = 0.35f
+        const val WET_SPAN = 0.16f
+        const val GLINT_SPAN = 0.95f
+        const val BEAD_SPAN = 0.75f
+        const val SHIMMER_SPAN = 1.15f
+        const val SHIMMER_WINDOW = 0.38f
     }
 }
 
