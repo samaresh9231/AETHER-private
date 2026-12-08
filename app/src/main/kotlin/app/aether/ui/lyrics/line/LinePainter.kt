@@ -1,384 +1,387 @@
-// Ported from PODIUM (feature/nowplaying/line, GPL-3.0).
-// Enhanced for AETHER with spatial 3D depth parallax, nib glow, and beat-reactive strokes.
+// Ported from PODIUM (feature/nowplaying/line, GPL-3.0). Its comments still cite PODIUM's design notes (D-81, LYRICS_ARCHITECTURE.md).
 package app.aether.ui.lyrics.line
 
-import android.graphics.BlurMaskFilter
-import android.graphics.Paint as AndroidPaint
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Typeface
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import app.aether.core.designsystem.glass.LocalReduceMotion
 import kotlin.math.abs
-import kotlin.math.hypot
-import kotlin.math.max
-import kotlin.math.min
+import kotlin.math.exp
+import kotlin.math.sin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
- * Visual configuration for drawing an [InkPath] in [LinePainter].
+ * Lyrics as one line: a white line writes the words by hand on black, flows from each phrase's last
+ * letter into the next, and draws instrumental line art between them, a single drawing the display
+ * follows. The drawing is a function of the playback position; a seek makes the pen retrace its route
+ * to the new place, never a new drawing. It's prepared off the main thread for each song and display
+ * shape; each frame only maps the position to a cursor and draws what's prepared. Time comes from a
+ * [LyricClock]: the display's own frame times, leaning onto [positionNow], so the pen moves the same
+ * distance every frame.
  *
- * All dimensions in [emPx] are scaled relative to the current lyric line's em size so the
- * calligraphy stays crisp across phones, tablets, and high-DPI displays.
+ * Enhanced with spatial 3D tilt parallax (interactive drag + subtle ambient float), Macro-to-Tapestry
+ * dynamic camera zoom driven by [GapType] and playhead velocity, atmospheric depth lighting, and
+ * bidirectional section pre-warming.
  */
-internal data class LinePaintStyle(
-    val inkColor: Color = Color(0xFFF6F5F2),
-    val flourishColor: Color = Color(0xFFD7E3FF),
-    val hairColor: Color = Color(0xB8F6F5F2),
-    val nibCoreColor: Color = Color(0xFFFFFFFF),
-    val glowColor: Color = Color(0xFF8AB4F8),
-    val letterWidthEm: Float = 0.056f,
-    val hairWidthEm: Float = 0.022f,
-    val flourishWidthEm: Float = 0.042f,
-    val glowRadiusEm: Float = 0.24f,
-    val glowAlpha: Float = 0.58f,
-    val parallaxDepthEm: Float = 0.14f,
-    val beatPulseStrength: Float = 0.35f,
-    val enableNibBlur: Boolean = true,
-)
-
-/**
- * Spatial depth & audio energy state passed into [LinePainter] each frame.
- *
- * [tiltX] and [tiltY] should be normalized in `[-1f, 1f]` (e.g., from sensor tilt or pointer/scroll
- * offset). [beatEnergy] should be in `[0f, 1f]` where `0f` is calm and `1f` is a strong beat/peak.
- */
-internal data class LineVisualState(
-    val revealTau: Float,
-    val tiltX: Float = 0f,
-    val tiltY: Float = 0f,
-    val beatEnergy: Float = 0f,
-    val ageFade: Float = 1f,
-)
-
-/**
- * Renders an [InkPath] with spatial 3D parallax offset, multi-pass nib glow, and beat-reactive
- * stroke thickness.
- *
- * Designed for low overhead in Compose `DrawScope`: reuses a single [Path] instance across glow
- * strokes and avoids per-frame collection allocations.
- */
-internal class LinePainter(
-    private val style: LinePaintStyle = LinePaintStyle(),
+@Composable
+internal fun ContinuousLine(
+    positionNow: () -> Long,
+    script: LineScript,
+    trackKey: String,
+    advancing: Boolean,
+    description: String,
+    modifier: Modifier = Modifier,
 ) {
-    private val scratchPath = Path()
-    private val glowPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-        isDither = true
-        this.style = AndroidPaint.Style.STROKE
-        strokeCap = AndroidPaint.Cap.ROUND
-        strokeJoin = AndroidPaint.Join.ROUND
-    }
-    private var cachedBlurRadiusPx: Float = -1f
-    private var cachedBlurColor: Int = 0
-
-    /**
-     * Draws [path] at origin ([originX], [originY]) with scale [emPx] according to [state].
-     */
-    fun draw(
-        drawScope: DrawScope,
-        path: InkPath,
-        originX: Float,
-        originY: Float,
-        emPx: Float,
-        state: LineVisualState,
+    val reduced = LocalReduceMotion.current
+    val density = LocalDensity.current.density
+    BoxWithConstraints(
+        modifier
+            .fillMaxSize()
+            .semantics {
+                contentDescription = description
+                liveRegion = LiveRegionMode.Polite
+            },
     ) {
-        if (path.count == 0 || emPx <= 0f) return
-
-        val tau = state.revealTau.coerceAtLeast(0f)
-        if (tau <= 0f) return
-
-        val beat = state.beatEnergy.coerceIn(0f, 1f)
-        val fade = state.ageFade.coerceIn(0f, 1f)
-        if (fade <= 0.005f) return
-
-        val beatScale = 1f + beat * style.beatPulseStrength
-        val depthShift = style.parallaxDepthEm * emPx
-        val parallaxX = state.tiltX.coerceIn(-1f, 1f) * depthShift
-        val parallaxY = state.tiltY.coerceIn(-1f, 1f) * depthShift
-
-        val baseX = originX + parallaxX
-        val baseY = originY + parallaxY
-
-        // 1. Pre-baked glow strokes behind the ink (D-82), revealed up to [tau].
-        if (path.glowStrokes.isNotEmpty() && style.glowAlpha > 0.005f) {
-            drawGlowStrokes(
-                drawScope = drawScope,
-                path = path,
-                baseX = baseX,
-                baseY = baseY,
-                emPx = emPx,
-                tau = tau,
-                beat = beat,
-                fade = fade,
-            )
-        }
-
-        // 2. Crisp inked segments revealed up to [tau].
-        drawInkRuns(
-            drawScope = drawScope,
-            path = path,
-            baseX = baseX,
-            baseY = baseY,
-            emPx = emPx,
-            tau = tau,
-            beatScale = beatScale,
-            fade = fade,
-        )
-
-        // 3. Hot nib highlight at the active tip when still drawing within [path.length].
-        if (tau < path.length && path.inkAt(tau)) {
-            drawNibTip(
-                drawScope = drawScope,
-                path = path,
-                baseX = baseX,
-                baseY = baseY,
-                emPx = emPx,
-                tau = tau,
-                beat = beat,
-                fade = fade,
-            )
-        }
-    }
-
-    private fun drawGlowStrokes(
-        drawScope: DrawScope,
-        path: InkPath,
-        baseX: Float,
-        baseY: Float,
-        emPx: Float,
-        tau: Float,
-        beat: Float,
-        fade: Float,
-    ) {
-        val gxs = path.glowXs
-        val gys = path.glowYs
-        val gTau = path.glowTau
-        val strokes = path.glowStrokes
-        if (gxs.size < 2 || strokes.size < 3) return
-
-        val glowRadiusPx = max(1f, style.glowRadiusEm * emPx * (1f + beat * 0.45f * style.beatPulseStrength))
-        val effectiveAlpha = (style.glowAlpha * fade * (0.85f + 0.25f * beat)).coerceIn(0f, 1f)
-        val argbColor = style.glowColor.copy(alpha = effectiveAlpha).toArgb()
-
-        val canvas = drawScope.drawContext.canvas.nativeCanvas
-        if (style.enableNibBlur) {
-            if (abs(glowRadiusPx - cachedBlurRadiusPx) > 0.5f || argbColor != cachedBlurColor) {
-                glowPaint.maskFilter = BlurMaskFilter(glowRadiusPx, BlurMaskFilter.Blur.NORMAL)
-                cachedBlurRadiusPx = glowRadiusPx
-                cachedBlurColor = argbColor
+        val aspect = if (constraints.maxWidth > 0) constraints.maxHeight.toFloat() / constraints.maxWidth else 1f
+        // Rounded so a resize by a pixel or two doesn't rebuild the drawing.
+        val shape = (aspect * 50f).toInt() / 50f
+        val outlines = remember { OutlineGlyphs() }
+        val composition by produceState<LineComposition?>(null, script, trackKey, shape) {
+            value = null
+            value = withContext(Dispatchers.Default) {
+                LineComposition(
+                    script,
+                    LineComposition.seedOf(trackKey),
+                    shape,
+                    { cp -> LineHand.glyph(cp) ?: outlines.glyph(cp) },
+                    outlines::word,
+                )
             }
-        } else {
-            glowPaint.maskFilter = null
         }
+        val current = composition ?: return@BoxWithConstraints
+        val painter = remember(density) { LinePainter(density) }
+        val frame = remember(current) { LineFrame() }
+        val playhead = remember(current) { LinePlayhead() }
+        val clock = remember(current) { LyricClock() }
 
-        glowPaint.color = argbColor
-        glowPaint.strokeWidth = max(1.5f, style.flourishWidthEm * emPx * (1.35f + beat * 0.35f))
+        var tick by remember { mutableLongStateOf(0L) }
+        var dragTiltX by remember { mutableFloatStateOf(0f) }
+        var dragTiltY by remember { mutableFloatStateOf(0f) }
+        var isDragging by remember { mutableStateOf(false) }
 
-        var i = 0
-        while (i + 2 < strokes.size) {
-            val first = strokes[i]
-            val last = strokes[i + 1]
-            i += 3
+        var stageTiltX by remember { mutableFloatStateOf(0f) }
+        var stageTiltY by remember { mutableFloatStateOf(0f) }
+        var cameraZoom by remember { mutableFloatStateOf(1f) }
+        var ambientGlow by remember { mutableFloatStateOf(0.08f) }
 
-            if (first >= last || last >= gTau.size) continue
-            if (gTau[first] > tau) continue
+        val isAdvancing by rememberUpdatedState(advancing)
+        val isReduced by rememberUpdatedState(reduced)
+        val position by rememberUpdatedState(positionNow)
 
-            scratchPath.rewind()
-            var added = 0
-            for (v in first until last) {
-                val t0 = gTau[v]
-                val t1 = gTau[v + 1]
-                val x0 = baseX + gxs[v] * emPx
-                val y0 = baseY + gys[v] * emPx
+        LaunchedEffect(current) {
+            var first = true
+            var prepared = -1
+            var lastNanos = 0L
 
-                if (tau >= t1) {
-                    if (added == 0) scratchPath.moveTo(x0, y0)
-                    else scratchPath.lineTo(x0, y0)
-                    added++
+            if (current.sections.isNotEmpty()) {
+                launch(Dispatchers.Default) { painter.prepare(current.geometry(0).path) }
+            }
 
-                    if (v + 1 == last) {
-                        scratchPath.lineTo(baseX + gxs[last] * emPx, baseY + gys[last] * emPx)
-                        added++
+            while (isActive) {
+                val nanos = withFrameNanos { it }
+                val dtSec = if (lastNanos == 0L) 0.016f else ((nanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                lastNanos = nanos
+
+                val at = clock.update(nanos, position(), isAdvancing)
+                playhead.update(current.cursorAt(at), nanos / 1_000_000, clock.jumped && !first, isReduced)
+                current.frameAt(playhead.shown, isReduced, frame)
+                first = false
+
+                // Macro-to-Tapestry camera zoom driven by musical gap type and seek speed.
+                val gapType = currentGapType(script, at)
+                val speedBoost = (abs(playhead.velocity).toFloat() * 0.045f).coerceIn(0f, 0.09f)
+
+                val targetZoom = when {
+                    isReduced -> 1f
+                    playhead.travelling -> (0.93f - speedBoost).coerceAtLeast(0.84f)
+                    gapType == GapType.INSTRUMENTAL -> 0.90f
+                    gapType == GapType.PAUSE -> 0.97f
+                    isAdvancing -> 1.035f
+                    else -> 1f
+                }
+
+                val targetGlow = when {
+                    isReduced -> 0.07f
+                    playhead.travelling -> 0.14f
+                    gapType == GapType.INSTRUMENTAL -> 0.12f
+                    isAdvancing -> 0.095f
+                    else -> 0.065f
+                }
+
+                // Spring-back drag tilt when released + gentle ambient spatial hover while playing.
+                if (!isDragging) {
+                    val returnAlpha = 1f - exp(-9.5f * dtSec)
+                    dragTiltX += (0f - dragTiltX) * returnAlpha
+                    dragTiltY += (0f - dragTiltY) * returnAlpha
+                    if (abs(dragTiltX) < 0.001f) dragTiltX = 0f
+                    if (abs(dragTiltY) < 0.001f) dragTiltY = 0f
+                }
+
+                val timeSec = nanos / 1_000_000_000.0
+                val idleHoverX = if (!isReduced && isAdvancing && !isDragging) (sin(timeSec * 0.55) * 0.16).toFloat() else 0f
+                val idleHoverY = if (!isReduced && isAdvancing && !isDragging) (sin(timeSec * 0.42 + 1.1) * 0.12).toFloat() else 0f
+
+                val desiredTiltX = if (isReduced) 0f else (dragTiltX + idleHoverX).coerceIn(-1f, 1f)
+                val desiredTiltY = if (isReduced) 0f else (dragTiltY + idleHoverY).coerceIn(-1f, 1f)
+
+                val cameraAlpha = if (isReduced) 1f else 1f - exp(-7.5f * dtSec)
+                val tiltAlpha = if (isReduced) 1f else 1f - exp(-14f * dtSec)
+
+                cameraZoom += (targetZoom - cameraZoom) * cameraAlpha
+                ambientGlow += (targetGlow - ambientGlow) * cameraAlpha
+                stageTiltX += (desiredTiltX - stageTiltX) * tiltAlpha
+                stageTiltY += (desiredTiltY - stageTiltY) * tiltAlpha
+
+                tick++
+
+                // Prepare adjacent sections (ahead and behind) before the pen reaches them.
+                if (frame.section != prepared) {
+                    prepared = frame.section
+                    val lo = (prepared - 1).coerceAtLeast(0)
+                    val hi = (prepared + 2).coerceAtMost(current.sections.lastIndex)
+                    if (lo <= hi) {
+                        launch(Dispatchers.Default) {
+                            for (i in lo..hi) painter.prepare(current.geometry(i).path)
+                        }
                     }
-                } else {
-                    val frac = if (t1 <= t0) 1f else ((tau - t0) / (t1 - t0)).coerceIn(0f, 1f)
-                    val ix = x0 + (baseX + gxs[v + 1] * emPx - x0) * frac
-                    val iy = y0 + (baseY + gys[v + 1] * emPx - y0) * frac
-                    if (added == 0) scratchPath.moveTo(x0, y0)
-                    else scratchPath.lineTo(x0, y0)
-                    scratchPath.lineTo(ix, iy)
-                    added += 2
-                    break
+                }
+
+                val cameraSettled = abs(cameraZoom - targetZoom) < 0.001f &&
+                    abs(stageTiltX - desiredTiltX) < 0.001f &&
+                    abs(stageTiltY - desiredTiltY) < 0.001f
+
+                // Paused and settled: poll gently for seeks instead of spinning at full refresh rate.
+                if (!isAdvancing && !playhead.travelling && !isDragging && cameraSettled) {
+                    lastNanos = 0L
+                    delay(PAUSED_POLL_MS)
                 }
             }
-
-            if (added >= 2) {
-                canvas.drawPath(scratchPath.asAndroidPath(), glowPaint)
-            }
         }
-    }
 
-    private fun drawInkRuns(
-        drawScope: DrawScope,
-        path: InkPath,
-        baseX: Float,
-        baseY: Float,
-        emPx: Float,
-        tau: Float,
-        beatScale: Float,
-        fade: Float,
-    ) {
-        val runs = path.runs
-        val segTau = path.tau
-        val lines = path.lines
-        if (runs.size < 3 || lines.size < 4) return
-
-        var idx = 0
-        while (idx + 2 < runs.size) {
-            val startSeg = runs[idx]
-            val endSegExclusive = runs[idx + 1]
-            val kind = runs[idx + 2].toByte()
-            idx += 3
-
-            if (kind == Ink.LIFT || startSeg >= endSegExclusive) continue
-            if (segTau[startSeg] > tau) continue
-
-            val strokeWidthPx = strokeWidthForKind(kind, emPx, beatScale)
-            val color = colorForKind(kind, fade)
-
-            var seg = startSeg
-            while (seg < endSegExclusive) {
-                val sStartTau = segTau[seg]
-                val sEndTau = segTau[seg + 1]
-                if (sStartTau > tau) break
-
-                val baseIdx = seg * 4
-                val sx0 = baseX + lines[baseIdx] * emPx
-                val sy0 = baseY + lines[baseIdx + 1] * emPx
-                val sx1 = baseX + lines[baseIdx + 2] * emPx
-                val sy1 = baseY + lines[baseIdx + 3] * emPx
-
-                if (tau >= sEndTau) {
-                    drawScope.drawLine(
-                        color = color,
-                        start = Offset(sx0, sy0),
-                        end = Offset(sx1, sy1),
-                        strokeWidth = strokeWidthPx,
-                        cap = StrokeCap.Round,
-                    )
-                } else {
-                    val frac = if (sEndTau <= sStartTau) 1f else ((tau - sStartTau) / (sEndTau - sStartTau)).coerceIn(0f, 1f)
-                    val px = sx0 + (sx1 - sx0) * frac
-                    val py = sy0 + (sy1 - sy0) * frac
-                    drawScope.drawLine(
-                        color = color,
-                        start = Offset(sx0, sy0),
-                        end = Offset(px, py),
-                        strokeWidth = strokeWidthPx,
-                        cap = StrokeCap.Round,
-                    )
-                    break
+        Canvas(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    if (!reduced) {
+                        cameraDistance = 14f * density
+                        rotationY = stageTiltX * 7.5f
+                        rotationX = -stageTiltY * 5.5f
+                        scaleX = cameraZoom
+                        scaleY = cameraZoom
+                        translationX = -stageTiltX * 10f * density
+                        translationY = -stageTiltY * 8f * density
+                    }
                 }
-                seg++
+                .pointerInput(current, reduced) {
+                    if (reduced) return@pointerInput
+                    detectDragGestures(
+                        onDragStart = { isDragging = true },
+                        onDragEnd = { isDragging = false },
+                        onDragCancel = { isDragging = false },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            val spanX = (size.width * 0.35f).coerceAtLeast(1f)
+                            val spanY = (size.height * 0.35f).coerceAtLeast(1f)
+                            dragTiltX = (dragTiltX + dragAmount.x / spanX).coerceIn(-1f, 1f)
+                            dragTiltY = (dragTiltY + dragAmount.y / spanY).coerceIn(-1f, 1f)
+                        },
+                    )
+                },
+        ) {
+            @Suppress("UNUSED_EXPRESSION")
+            tick // read in the draw phase: a new frame redraws without recomposing
+            drawRect(LineInk.Paper)
+
+            if (size.width > 0f && size.height > 0f) {
+                val maxDim = maxOf(size.width, size.height)
+                val lightCenter = Offset(
+                    x = size.width * (0.5f + stageTiltX * 0.14f),
+                    y = size.height * (0.48f + stageTiltY * 0.14f),
+                )
+
+                // Soft atmospheric studio backlight behind the ink so calligraphy floats with depth.
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFF9EC5FF).copy(alpha = ambientGlow),
+                            Color(0xFF4A6FA5).copy(alpha = ambientGlow * 0.35f),
+                            Color.Transparent,
+                        ),
+                        center = lightCenter,
+                        radius = maxDim * 0.72f,
+                    ),
+                )
+            }
+
+            drawIntoCanvas { painter.draw(it.nativeCanvas, size.width, size.height, current, frame, reduced) }
+
+            if (size.width > 0f && size.height > 0f) {
+                val maxDim = maxOf(size.width, size.height)
+                // Subtle optical vignette framing the 3D tilted stage.
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            Color.Black.copy(alpha = 0.38f),
+                        ),
+                        center = Offset(size.width * 0.5f, size.height * 0.5f),
+                        radius = maxDim * 0.85f,
+                    ),
+                )
             }
         }
-    }
-
-    private fun drawNibTip(
-        drawScope: DrawScope,
-        path: InkPath,
-        baseX: Float,
-        baseY: Float,
-        emPx: Float,
-        tau: Float,
-        beat: Float,
-        fade: Float,
-    ) {
-        val tipX = baseX + path.xAt(tau) * emPx
-        val tipY = baseY + path.yAt(tau) * emPx
-        val tx = path.tangentXAt(tau)
-        val ty = path.tangentYAt(tau)
-
-        val coreRadius = max(2f, (style.letterWidthEm * 0.65f + beat * 0.025f) * emPx)
-        val haloRadius = coreRadius * (2.2f + beat * 0.9f)
-
-        drawScope.drawCircle(
-            color = style.glowColor.copy(alpha = (0.42f * fade * (0.8f + 0.4f * beat)).coerceIn(0f, 1f)),
-            radius = haloRadius,
-            center = Offset(tipX, tipY),
-            blendMode = BlendMode.Plus,
-        )
-
-        drawScope.drawCircle(
-            color = style.nibCoreColor.copy(alpha = (0.95f * fade).coerceIn(0f, 1f)),
-            radius = coreRadius,
-            center = Offset(tipX, tipY),
-            blendMode = BlendMode.Plus,
-        )
-
-        // Subtle directional streak along travel vector for high-speed pen motion.
-        val speed = hypot(tx, ty)
-        if (speed > 0.01f) {
-            val tailLen = coreRadius * (1.4f + beat * 1.1f)
-            drawScope.drawLine(
-                color = style.nibCoreColor.copy(alpha = (0.55f * fade).coerceIn(0f, 1f)),
-                start = Offset(tipX - tx * tailLen, tipY - ty * tailLen),
-                end = Offset(tipX, tipY),
-                strokeWidth = max(1.5f, coreRadius * 0.85f),
-                cap = StrokeCap.Round,
-                blendMode = BlendMode.Plus,
-            )
-        }
-    }
-
-    private fun strokeWidthForKind(kind: Byte, emPx: Float, beatScale: Float): Float {
-        val baseEm = when (kind) {
-            Ink.HAIR -> style.hairWidthEm
-            Ink.FLOURISH -> style.flourishWidthEm
-            else -> style.letterWidthEm
-        }
-        return max(1f, baseEm * emPx * beatScale)
-    }
-
-    private fun colorForKind(kind: Byte, fade: Float): Color {
-        val raw = when (kind) {
-            Ink.HAIR -> style.hairColor
-            Ink.FLOURISH -> style.flourishColor
-            else -> style.inkColor
-        }
-        return raw.copy(alpha = (raw.alpha * fade).coerceIn(0f, 1f))
-    }
-
-    private fun Color.toArgb(): Int {
-        val a = (alpha * 255f + 0.5f).toInt().coerceIn(0, 255)
-        val r = (red * 255f + 0.5f).toInt().coerceIn(0, 255)
-        val g = (green * 255f + 0.5f).toInt().coerceIn(0, 255)
-        val b = (blue * 255f + 0.5f).toInt().coerceIn(0, 255)
-        return (a shl 24) or (r shl 16) or (g shl 8) or b
-    }
-
-    /** Optional helper to draw a subtle debug/preview bounding ring if needed during UI tuning. */
-    fun drawBoundsOutline(
-        drawScope: DrawScope,
-        path: InkPath,
-        originX: Float,
-        originY: Float,
-        emPx: Float,
-        color: Color = Color(0x33FFFFFF),
-    ) {
-        if (path.count == 0 || emPx <= 0f) return
-        val left = originX + path.minX * emPx
-        val top = originY + path.minY * emPx
-        val width = max(0f, (path.maxX - path.minX) * emPx)
-        val height = max(0f, (path.maxY - path.minY) * emPx)
-        drawScope.drawRect(
-            color = color,
-            topLeft = Offset(left, top),
-            size = androidx.compose.ui.geometry.Size(width, height),
-            style = Stroke(width = 1f),
-        )
     }
 }
+
+private fun currentGapType(script: LineScript, atMs: Long): GapType {
+    if (script.phrases.isEmpty()) return GapType.INSTRUMENTAL
+    val idx = script.phraseIndexAt(atMs)
+    if (idx < 0) return GapType.INSTRUMENTAL
+    val phrase = script.phrases[idx]
+    return if (atMs > phrase.endMs) script.gapTypeAfter(idx) else GapType.BREATH
+}
+
+/**
+ * Characters the hand doesn't write (another script, a symbol), traced from the system font's
+ * outline so the pen still draws them as line (§12.2). Slanted like the hand, sized to its
+ * x-height, cached; thread-safe (the composition is prepared off the main thread).
+ */
+internal class OutlineGlyphs {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.DEFAULT
+        textSize = TEXT_SIZE
+    }
+    private val path = Path()
+    private val cache = HashMap<Int, Glyph?>()
+    private val words = HashMap<String, Glyph?>()
+
+    fun glyph(codePoint: Int): Glyph? = synchronized(this) {
+        if (cache.containsKey(codePoint)) return cache[codePoint]
+        build(codePoint).also { cache[codePoint] = it }
+    }
+
+    /**
+     * A word with letters the hand doesn't write, traced whole; null for a word it does. Joined
+     * scripts only take their right shapes as words: traced one by one, Urdu's letters came out
+     * unjoined and backwards, and Hindi's lost their vowel signs' places. Upright, as the script's own
+     * forms are, and gone through in reading order.
+     */
+    fun word(word: String): Glyph? = synchronized(this) {
+        if (handWrites(word)) return null
+        if (words.containsKey(word)) return words[word]
+        buildWord(word).also { words[word] = it }
+    }
+
+    private fun handWrites(word: String): Boolean {
+        var i = 0
+        while (i < word.length) {
+            val cp = word.codePointAt(i)
+            if (Character.isLetter(cp) && LineHand.glyph(cp) == null) return false
+            i += Character.charCount(cp)
+        }
+        return true
+    }
+
+    private fun buildWord(word: String): Glyph? {
+        path.reset()
+        paint.getTextPath(word, 0, word.length, 0f, 0f, path)
+        // Joined letters overlap: as one outline, the pen doesn't draw the seams between them.
+        val whole = Path()
+        val traced = contours(if (whole.op(path, Path.Op.UNION)) whole else path, slant = 0f)
+        val ordered = if (LinePhraseSetter.isRightToLeft(word)) {
+            traced.sortedByDescending { edge(it, right = true) }
+        } else {
+            traced.sortedBy { edge(it, right = false) }
+        }
+        return Glyph.traced(ordered, (paint.measureText(word) / 100f).coerceAtLeast(0.2f))
+    }
+
+    /** The contour's furthest x on one side (x and y alternate in it). */
+    private fun edge(contour: FloatArray, right: Boolean): Float {
+        var at = contour[0]
+        for (i in contour.indices step 2) at = if (right) maxOf(at, contour[i]) else minOf(at, contour[i])
+        return at
+    }
+
+    private fun build(codePoint: Int): Glyph? {
+        if (Character.isWhitespace(codePoint) || Character.getType(codePoint) == Character.CONTROL.toInt()) return null
+        val text = String(Character.toChars(codePoint))
+        path.reset()
+        paint.getTextPath(text, 0, text.length, 0f, 0f, path)
+        val advance = paint.measureText(text) / 100f
+        return Glyph.traced(contours(path, SLANT), advance.coerceAtLeast(0.2f))
+    }
+
+    private fun contours(path: Path, slant: Float): List<FloatArray> {
+        val points = path.approximate(0.6f)
+        val contours = ArrayList<FloatArray>()
+        val current = FloatList(64)
+        var lastFraction = -1f
+        var i = 0
+        while (i + 2 < points.size) {
+            val fraction = points[i]
+            // Two points with the same fraction: the path moves to a new contour.
+            if (fraction == lastFraction && current.size > 0) {
+                if (current.size >= 4) contours += current.toArray()
+                current.clear()
+            }
+            val x = points[i + 1]
+            val y = points[i + 2]
+            current.add((x - y * slant) / 100f, y / 100f)
+            lastFraction = fraction
+            i += 3
+        }
+        if (current.size >= 4) contours += current.toArray()
+        return contours
+    }
+
+    private companion object {
+        /** Sized so the system font's x-height meets the hand's (half an em). */
+        const val TEXT_SIZE = 92f
+        const val SLANT = 0.16f
+    }
+}
+
+private const val PAUSED_POLL_MS = 250L
