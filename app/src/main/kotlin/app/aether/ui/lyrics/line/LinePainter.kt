@@ -1,387 +1,531 @@
 // Ported from PODIUM (feature/nowplaying/line, GPL-3.0). Its comments still cite PODIUM's design notes (D-81, LYRICS_ARCHITECTURE.md).
 package app.aether.ui.lyrics.line
 
+import android.graphics.BlurMaskFilter
+import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.Typeface
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
-import app.aether.core.designsystem.glass.LocalReduceMotion
 import kotlin.math.abs
-import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.sin
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+
+/** Color palette and zero-allocation integer blending for the continuous ink stage. */
+internal object LineInk {
+    /** Deep obsidian paper background (Compose Color for Canvas.drawRect). */
+    val Paper: Color = Color(0xFF000000)
+
+    /** Hot crisp white ink for active lettering. */
+    const val White: Int = 0xFFFFFFFF.toInt()
+
+    /** Cooled silver-white ink for completed phrases receding in depth. */
+    const val Settled: Int = 0xFFB8C4D8.toInt()
+
+    /** Delicate translucent hairline connecting consecutive words. */
+    const val Hair: Int = 0x99DCE6F7.toInt()
+
+    /** Luminous ice-silver ink for inter-phrase connectors and instrumental motifs. */
+    const val Flourish: Int = 0xD9DDE9FF.toInt()
+
+    /** Celestial blue-white aura for the outer ink glow (D-82). */
+    const val GlowOuter: Int = 0xFF7FB2FF.toInt()
+
+    /** Bright ice-cyan inner halo hugging active strokes. */
+    const val GlowInner: Int = 0xFFC7E0FF.toInt()
+
+    /** Warm white-gold core at the active pen nib. */
+    const val NibHot: Int = 0xFFFFF4DC.toInt()
+
+    /** Pearlescent ink droplets along instrumental motifs. */
+    const val Bead: Int = 0xFFF2F7FF.toInt()
+
+    /** Starlight sparkle glints along instrumental motifs. */
+    const val Glint: Int = 0xFFFFFFFF.toInt()
+
+    /** Zero-allocation ARGB linear interpolation between [a] and [b] by [t] in `0f..1f`. */
+    fun mix(a: Int, b: Int, t: Float): Int {
+        val f = t.coerceIn(0f, 1f)
+        val inv = 1f - f
+        val aa = (a ushr 24) and 0xFF
+        val ar = (a ushr 16) and 0xFF
+        val ag = (a ushr 8) and 0xFF
+        val ab = a and 0xFF
+
+        val ba = (b ushr 24) and 0xFF
+        val br = (b ushr 16) and 0xFF
+        val bg = (b ushr 8) and 0xFF
+        val bb = b and 0xFF
+
+        val oa = (aa * inv + ba * f + 0.5f).toInt().coerceIn(0, 255)
+        val or = (ar * inv + br * f + 0.5f).toInt().coerceIn(0, 255)
+        val og = (ag * inv + bg * f + 0.5f).toInt().coerceIn(0, 255)
+        val ob = (ab * inv + bb * f + 0.5f).toInt().coerceIn(0, 255)
+        return (oa shl 24) or (or shl 16) or (og shl 8) or ob
+    }
+
+    /** Returns [argb] with its alpha channel scaled by [alphaScale] in `0f..1f`. */
+    fun withAlpha(argb: Int, alphaScale: Float): Int {
+        val a = (((argb ushr 24) and 0xFF) * alphaScale.coerceIn(0f, 1f) + 0.5f).toInt().coerceIn(0, 255)
+        return (a shl 24) or (argb and 0x00FFFFFF)
+    }
+}
 
 /**
- * Lyrics as one line: a white line writes the words by hand on black, flows from each phrase's last
- * letter into the next, and draws instrumental line art between them, a single drawing the display
- * follows. The drawing is a function of the playback position; a seek makes the pen retrace its route
- * to the new place, never a new drawing. It's prepared off the main thread for each song and display
- * shape; each frame only maps the position to a cursor and draws what's prepared. Time comes from a
- * [LyricClock]: the display's own frame times, leaning onto [positionNow], so the pen moves the same
- * distance every frame.
+ * Renders [LineComposition] onto an Android [Canvas] using pre-built [InkPath] geometry and
+ * thread-safe pre-cached glow paths.
  *
- * Enhanced with spatial 3D tilt parallax (interactive drag + subtle ambient float), Macro-to-Tapestry
- * dynamic camera zoom driven by [GapType] and playhead velocity, atmospheric depth lighting, and
- * bidirectional section pre-warming.
+ * Features:
+ * - Multi-pass atmospheric glow (D-82) with bass-swell reactivity (`frame.swell`).
+ * - Molten-to-cool ink lifecycle: active lines burn crisp white; past lines cool into silver-slate depth.
+ * - Zero-allocation batch rendering via `Canvas.drawLines` per run.
+ * - Luminous motif pearls (`beads`), twinkling 4-point star `glints`, and a directional nib flare.
  */
-@Composable
-internal fun ContinuousLine(
-    positionNow: () -> Long,
-    script: LineScript,
-    trackKey: String,
-    advancing: Boolean,
-    description: String,
-    modifier: Modifier = Modifier,
-) {
-    val reduced = LocalReduceMotion.current
-    val density = LocalDensity.current.density
-    BoxWithConstraints(
-        modifier
-            .fillMaxSize()
-            .semantics {
-                contentDescription = description
-                liveRegion = LiveRegionMode.Polite
-            },
-    ) {
-        val aspect = if (constraints.maxWidth > 0) constraints.maxHeight.toFloat() / constraints.maxWidth else 1f
-        // Rounded so a resize by a pixel or two doesn't rebuild the drawing.
-        val shape = (aspect * 50f).toInt() / 50f
-        val outlines = remember { OutlineGlyphs() }
-        val composition by produceState<LineComposition?>(null, script, trackKey, shape) {
-            value = null
-            value = withContext(Dispatchers.Default) {
-                LineComposition(
-                    script,
-                    LineComposition.seedOf(trackKey),
-                    shape,
-                    { cp -> LineHand.glyph(cp) ?: outlines.glyph(cp) },
-                    outlines::word,
-                )
+internal class LinePainter(private val density: Float) {
+
+    private val cacheLock = Any()
+    private val preparedPaths = ArrayList<Pair<InkPath, Array<Path>>>(MAX_PREPARED_PATHS)
+
+    private val scratchGlowPath = Path()
+
+    private val outerGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    private val innerGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    private val beadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private val glintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    private val nibPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private var cachedBlurRadiusEm = -1f
+
+    /**
+     * Pre-builds native [Path] objects for [path]'s simplified glow strokes off the main thread.
+     * Safe to call concurrently from `Dispatchers.Default`.
+     */
+    fun prepare(path: InkPath) {
+        if (path.glowStrokes.isEmpty() || path.glowXs.size < 2) return
+        synchronized(cacheLock) {
+            for (i in preparedPaths.indices) {
+                if (preparedPaths[i].first === path) return
             }
         }
-        val current = composition ?: return@BoxWithConstraints
-        val painter = remember(density) { LinePainter(density) }
-        val frame = remember(current) { LineFrame() }
-        val playhead = remember(current) { LinePlayhead() }
-        val clock = remember(current) { LyricClock() }
 
-        var tick by remember { mutableLongStateOf(0L) }
-        var dragTiltX by remember { mutableFloatStateOf(0f) }
-        var dragTiltY by remember { mutableFloatStateOf(0f) }
-        var isDragging by remember { mutableStateOf(false) }
-
-        var stageTiltX by remember { mutableFloatStateOf(0f) }
-        var stageTiltY by remember { mutableFloatStateOf(0f) }
-        var cameraZoom by remember { mutableFloatStateOf(1f) }
-        var ambientGlow by remember { mutableFloatStateOf(0.08f) }
-
-        val isAdvancing by rememberUpdatedState(advancing)
-        val isReduced by rememberUpdatedState(reduced)
-        val position by rememberUpdatedState(positionNow)
-
-        LaunchedEffect(current) {
-            var first = true
-            var prepared = -1
-            var lastNanos = 0L
-
-            if (current.sections.isNotEmpty()) {
-                launch(Dispatchers.Default) { painter.prepare(current.geometry(0).path) }
-            }
-
-            while (isActive) {
-                val nanos = withFrameNanos { it }
-                val dtSec = if (lastNanos == 0L) 0.016f else ((nanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                lastNanos = nanos
-
-                val at = clock.update(nanos, position(), isAdvancing)
-                playhead.update(current.cursorAt(at), nanos / 1_000_000, clock.jumped && !first, isReduced)
-                current.frameAt(playhead.shown, isReduced, frame)
-                first = false
-
-                // Macro-to-Tapestry camera zoom driven by musical gap type and seek speed.
-                val gapType = currentGapType(script, at)
-                val speedBoost = (abs(playhead.velocity).toFloat() * 0.045f).coerceIn(0f, 0.09f)
-
-                val targetZoom = when {
-                    isReduced -> 1f
-                    playhead.travelling -> (0.93f - speedBoost).coerceAtLeast(0.84f)
-                    gapType == GapType.INSTRUMENTAL -> 0.90f
-                    gapType == GapType.PAUSE -> 0.97f
-                    isAdvancing -> 1.035f
-                    else -> 1f
-                }
-
-                val targetGlow = when {
-                    isReduced -> 0.07f
-                    playhead.travelling -> 0.14f
-                    gapType == GapType.INSTRUMENTAL -> 0.12f
-                    isAdvancing -> 0.095f
-                    else -> 0.065f
-                }
-
-                // Spring-back drag tilt when released + gentle ambient spatial hover while playing.
-                if (!isDragging) {
-                    val returnAlpha = 1f - exp(-9.5f * dtSec)
-                    dragTiltX += (0f - dragTiltX) * returnAlpha
-                    dragTiltY += (0f - dragTiltY) * returnAlpha
-                    if (abs(dragTiltX) < 0.001f) dragTiltX = 0f
-                    if (abs(dragTiltY) < 0.001f) dragTiltY = 0f
-                }
-
-                val timeSec = nanos / 1_000_000_000.0
-                val idleHoverX = if (!isReduced && isAdvancing && !isDragging) (sin(timeSec * 0.55) * 0.16).toFloat() else 0f
-                val idleHoverY = if (!isReduced && isAdvancing && !isDragging) (sin(timeSec * 0.42 + 1.1) * 0.12).toFloat() else 0f
-
-                val desiredTiltX = if (isReduced) 0f else (dragTiltX + idleHoverX).coerceIn(-1f, 1f)
-                val desiredTiltY = if (isReduced) 0f else (dragTiltY + idleHoverY).coerceIn(-1f, 1f)
-
-                val cameraAlpha = if (isReduced) 1f else 1f - exp(-7.5f * dtSec)
-                val tiltAlpha = if (isReduced) 1f else 1f - exp(-14f * dtSec)
-
-                cameraZoom += (targetZoom - cameraZoom) * cameraAlpha
-                ambientGlow += (targetGlow - ambientGlow) * cameraAlpha
-                stageTiltX += (desiredTiltX - stageTiltX) * tiltAlpha
-                stageTiltY += (desiredTiltY - stageTiltY) * tiltAlpha
-
-                tick++
-
-                // Prepare adjacent sections (ahead and behind) before the pen reaches them.
-                if (frame.section != prepared) {
-                    prepared = frame.section
-                    val lo = (prepared - 1).coerceAtLeast(0)
-                    val hi = (prepared + 2).coerceAtMost(current.sections.lastIndex)
-                    if (lo <= hi) {
-                        launch(Dispatchers.Default) {
-                            for (i in lo..hi) painter.prepare(current.geometry(i).path)
-                        }
+        val strokes = path.glowStrokes
+        val gxs = path.glowXs
+        val gys = path.glowYs
+        val count = strokes.size / 3
+        val built = Array(count) { idx ->
+            val base = idx * 3
+            val first = strokes[base]
+            val last = strokes[base + 1].coerceAtMost(gxs.lastIndex)
+            Path().apply {
+                if (first <= last && first >= 0) {
+                    moveTo(gxs[first], gys[first])
+                    for (v in (first + 1)..last) {
+                        lineTo(gxs[v], gys[v])
                     }
                 }
-
-                val cameraSettled = abs(cameraZoom - targetZoom) < 0.001f &&
-                    abs(stageTiltX - desiredTiltX) < 0.001f &&
-                    abs(stageTiltY - desiredTiltY) < 0.001f
-
-                // Paused and settled: poll gently for seeks instead of spinning at full refresh rate.
-                if (!isAdvancing && !playhead.travelling && !isDragging && cameraSettled) {
-                    lastNanos = 0L
-                    delay(PAUSED_POLL_MS)
-                }
             }
         }
 
-        Canvas(
-            Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    if (!reduced) {
-                        cameraDistance = 14f * density
-                        rotationY = stageTiltX * 7.5f
-                        rotationX = -stageTiltY * 5.5f
-                        scaleX = cameraZoom
-                        scaleY = cameraZoom
-                        translationX = -stageTiltX * 10f * density
-                        translationY = -stageTiltY * 8f * density
-                    }
-                }
-                .pointerInput(current, reduced) {
-                    if (reduced) return@pointerInput
-                    detectDragGestures(
-                        onDragStart = { isDragging = true },
-                        onDragEnd = { isDragging = false },
-                        onDragCancel = { isDragging = false },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            val spanX = (size.width * 0.35f).coerceAtLeast(1f)
-                            val spanY = (size.height * 0.35f).coerceAtLeast(1f)
-                            dragTiltX = (dragTiltX + dragAmount.x / spanX).coerceIn(-1f, 1f)
-                            dragTiltY = (dragTiltY + dragAmount.y / spanY).coerceIn(-1f, 1f)
-                        },
-                    )
-                },
-        ) {
-            @Suppress("UNUSED_EXPRESSION")
-            tick // read in the draw phase: a new frame redraws without recomposing
-            drawRect(LineInk.Paper)
-
-            if (size.width > 0f && size.height > 0f) {
-                val maxDim = maxOf(size.width, size.height)
-                val lightCenter = Offset(
-                    x = size.width * (0.5f + stageTiltX * 0.14f),
-                    y = size.height * (0.48f + stageTiltY * 0.14f),
-                )
-
-                // Soft atmospheric studio backlight behind the ink so calligraphy floats with depth.
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            Color(0xFF9EC5FF).copy(alpha = ambientGlow),
-                            Color(0xFF4A6FA5).copy(alpha = ambientGlow * 0.35f),
-                            Color.Transparent,
-                        ),
-                        center = lightCenter,
-                        radius = maxDim * 0.72f,
-                    ),
-                )
+        synchronized(cacheLock) {
+            for (i in preparedPaths.indices) {
+                if (preparedPaths[i].first === path) return
             }
-
-            drawIntoCanvas { painter.draw(it.nativeCanvas, size.width, size.height, current, frame, reduced) }
-
-            if (size.width > 0f && size.height > 0f) {
-                val maxDim = maxOf(size.width, size.height)
-                // Subtle optical vignette framing the 3D tilted stage.
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            Color.Black.copy(alpha = 0.38f),
-                        ),
-                        center = Offset(size.width * 0.5f, size.height * 0.5f),
-                        radius = maxDim * 0.85f,
-                    ),
-                )
+            if (preparedPaths.size >= MAX_PREPARED_PATHS) {
+                preparedPaths.removeAt(0)
             }
+            preparedPaths.add(path to built)
         }
     }
-}
 
-private fun currentGapType(script: LineScript, atMs: Long): GapType {
-    if (script.phrases.isEmpty()) return GapType.INSTRUMENTAL
-    val idx = script.phraseIndexAt(atMs)
-    if (idx < 0) return GapType.INSTRUMENTAL
-    val phrase = script.phrases[idx]
-    return if (atMs > phrase.endMs) script.gapTypeAfter(idx) else GapType.BREATH
-}
-
-/**
- * Characters the hand doesn't write (another script, a symbol), traced from the system font's
- * outline so the pen still draws them as line (§12.2). Slanted like the hand, sized to its
- * x-height, cached; thread-safe (the composition is prepared off the main thread).
- */
-internal class OutlineGlyphs {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.DEFAULT
-        textSize = TEXT_SIZE
-    }
-    private val path = Path()
-    private val cache = HashMap<Int, Glyph?>()
-    private val words = HashMap<String, Glyph?>()
-
-    fun glyph(codePoint: Int): Glyph? = synchronized(this) {
-        if (cache.containsKey(codePoint)) return cache[codePoint]
-        build(codePoint).also { cache[codePoint] = it }
+    private fun getOrPrepareGlowPaths(path: InkPath): Array<Path> {
+        synchronized(cacheLock) {
+            for (i in preparedPaths.indices) {
+                if (preparedPaths[i].first === path) {
+                    val hit = preparedPaths.removeAt(i)
+                    preparedPaths.add(hit)
+                    return hit.second
+                }
+            }
+        }
+        prepare(path)
+        synchronized(cacheLock) {
+            for (i in preparedPaths.indices) {
+                if (preparedPaths[i].first === path) return preparedPaths[i].second
+            }
+        }
+        return emptyArray()
     }
 
     /**
-     * A word with letters the hand doesn't write, traced whole; null for a word it does. Joined
-     * scripts only take their right shapes as words: traced one by one, Urdu's letters came out
-     * unjoined and backwards, and Hindi's lost their vowel signs' places. Upright, as the script's own
-     * forms are, and gone through in reading order.
+     * Draws all visible sections of [composition] up to [frame] onto [canvas].
      */
-    fun word(word: String): Glyph? = synchronized(this) {
-        if (handWrites(word)) return null
-        if (words.containsKey(word)) return words[word]
-        buildWord(word).also { words[word] = it }
-    }
+    fun draw(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        composition: LineComposition,
+        frame: LineFrame,
+        reduced: Boolean,
+    ) {
+        if (width <= 0f || height <= 0f || composition.sections.isEmpty()) return
 
-    private fun handWrites(word: String): Boolean {
-        var i = 0
-        while (i < word.length) {
-            val cp = word.codePointAt(i)
-            if (Character.isLetter(cp) && LineHand.glyph(cp) == null) return false
-            i += Character.charCount(cp)
+        val emPx = width / composition.viewWidth
+        if (emPx <= 0f) return
+
+        val activeIdx = frame.section.coerceIn(0, composition.sections.lastIndex)
+        val swell = if (reduced) 0f else frame.swell.coerceIn(0f, 1f)
+
+        val halfW = composition.viewWidth * 0.5f + CULL_MARGIN_EM
+        val halfH = composition.viewHeight * 0.5f + CULL_MARGIN_EM
+        val viewLeft = frame.cameraX - halfW
+        val viewRight = frame.cameraX + halfW
+        val viewTop = frame.cameraY - halfH
+        val viewBottom = frame.cameraY + halfH
+
+        // Ensure minimum 1px hairline visibility even on high-DPI displays.
+        val minHairEm = (1.15f / emPx).coerceAtLeast(0.014f)
+
+        // Update blur filter only when radius changes meaningfully to avoid GPU shader churn.
+        val targetBlurEm = (0.15f + swell * 0.08f).coerceAtLeast(0.06f)
+        if (!reduced && abs(targetBlurEm - cachedBlurRadiusEm) > 0.004f) {
+            outerGlowPaint.maskFilter = BlurMaskFilter(targetBlurEm, BlurMaskFilter.Blur.NORMAL)
+            cachedBlurRadiusEm = targetBlurEm
+        } else if (reduced && cachedBlurRadiusEm != 0f) {
+            outerGlowPaint.maskFilter = null
+            cachedBlurRadiusEm = 0f
         }
-        return true
-    }
 
-    private fun buildWord(word: String): Glyph? {
-        path.reset()
-        paint.getTextPath(word, 0, word.length, 0f, 0f, path)
-        // Joined letters overlap: as one outline, the pen doesn't draw the seams between them.
-        val whole = Path()
-        val traced = contours(if (whole.op(path, Path.Op.UNION)) whole else path, slant = 0f)
-        val ordered = if (LinePhraseSetter.isRightToLeft(word)) {
-            traced.sortedByDescending { edge(it, right = true) }
-        } else {
-            traced.sortedBy { edge(it, right = false) }
-        }
-        return Glyph.traced(ordered, (paint.measureText(word) / 100f).coerceAtLeast(0.2f))
-    }
+        canvas.save()
+        canvas.translate(width * 0.5f, height * 0.5f)
+        canvas.scale(emPx, emPx)
+        canvas.translate(-frame.cameraX, -frame.cameraY)
 
-    /** The contour's furthest x on one side (x and y alternate in it). */
-    private fun edge(contour: FloatArray, right: Boolean): Float {
-        var at = contour[0]
-        for (i in contour.indices step 2) at = if (right) maxOf(at, contour[i]) else minOf(at, contour[i])
-        return at
-    }
+        try {
+            val firstVisible = (activeIdx - MAX_BACK_SECTIONS).coerceAtLeast(0)
+            for (s in firstVisible..activeIdx) {
+                val section = composition.sections[s]
+                if (section.maxX < viewLeft || section.minX > viewRight ||
+                    section.maxY < viewTop || section.minY > viewBottom
+                ) {
+                    continue
+                }
 
-    private fun build(codePoint: Int): Glyph? {
-        if (Character.isWhitespace(codePoint) || Character.getType(codePoint) == Character.CONTROL.toInt()) return null
-        val text = String(Character.toChars(codePoint))
-        path.reset()
-        paint.getTextPath(text, 0, text.length, 0f, 0f, path)
-        val advance = paint.measureText(text) / 100f
-        return Glyph.traced(contours(path, SLANT), advance.coerceAtLeast(0.2f))
-    }
+                val isActive = s == activeIdx
+                val tau = if (isActive) frame.tau.coerceIn(0f, section.length) else section.length
+                if (tau <= 0f) continue
 
-    private fun contours(path: Path, slant: Float): List<FloatArray> {
-        val points = path.approximate(0.6f)
-        val contours = ArrayList<FloatArray>()
-        val current = FloatList(64)
-        var lastFraction = -1f
-        var i = 0
-        while (i + 2 < points.size) {
-            val fraction = points[i]
-            // Two points with the same fraction: the path moves to a new contour.
-            if (fraction == lastFraction && current.size > 0) {
-                if (current.size >= 4) contours += current.toArray()
-                current.clear()
+                val geom = composition.geometry(s)
+                val path = geom.path
+                if (path.count < 2) continue
+
+                val age = activeIdx - s
+                // Past sections cool and soften subtly so the active line commands full visual focus.
+                val ageFactor = when {
+                    isActive -> 1f
+                    age == 1 -> 0.78f
+                    age == 2 -> 0.60f
+                    else -> (0.48f - (age - 3) * 0.06f).coerceAtLeast(0.24f)
+                }
+
+                // 1. Atmospheric glow aura behind the ink (D-82).
+                drawGlow(
+                    canvas = canvas,
+                    path = path,
+                    tau = tau,
+                    isSettled = !isActive,
+                    ageFactor = ageFactor,
+                    swell = if (isActive) swell else swell * 0.35f,
+                    reduced = reduced,
+                )
+
+                // 2. Crisp primary calligraphic strokes.
+                drawInkRuns(
+                    canvas = canvas,
+                    path = path,
+                    tau = tau,
+                    isSettled = !isActive,
+                    ageFactor = ageFactor,
+                    swell = if (isActive) swell else 0f,
+                    minHairEm = minHairEm,
+                )
+
+                // 3. Instrumental motif pearls (beads) & starlight glints.
+                if (geom.beads.isNotEmpty() || geom.glints.isNotEmpty()) {
+                    drawMotifOrnaments(
+                        canvas = canvas,
+                        geom = geom,
+                        tau = tau,
+                        isSettled = !isActive,
+                        ageFactor = ageFactor,
+                        swell = swell,
+                        reduced = reduced,
+                    )
+                }
+
+                // 4. White-hot directional pen nib flare at the active writing tip.
+                if (isActive && frame.penDown && tau < section.length) {
+                    drawPenNib(
+                        canvas = canvas,
+                        path = path,
+                        frame = frame,
+                        swell = swell,
+                        reduced = reduced,
+                    )
+                }
             }
-            val x = points[i + 1]
-            val y = points[i + 2]
-            current.add((x - y * slant) / 100f, y / 100f)
-            lastFraction = fraction
-            i += 3
+        } finally {
+            canvas.restore()
         }
-        if (current.size >= 4) contours += current.toArray()
-        return contours
+    }
+
+    private fun drawGlow(
+        canvas: Canvas,
+        path: InkPath,
+        tau: Float,
+        isSettled: Boolean,
+        ageFactor: Float,
+        swell: Float,
+        reduced: Boolean,
+    ) {
+        val strokes = path.glowStrokes
+        val gxs = path.glowXs
+        val gys = path.glowYs
+        val gTau = path.glowTau
+        if (strokes.isEmpty() || gxs.size < 2) return
+
+        val cached = getOrPrepareGlowPaths(path)
+        val strokeCount = strokes.size / 3
+
+        val outerAlpha = ((if (isSettled) 0.24f else 0.48f) * ageFactor * (1f + swell * 0.35f)).coerceIn(0f, 0.85f)
+        val innerAlpha = ((if (isSettled) 0.14f else 0.34f) * ageFactor * (1f + swell * 0.25f)).coerceIn(0f, 0.75f)
+
+        outerGlowPaint.color = LineInk.withAlpha(LineInk.GlowOuter, outerAlpha)
+        outerGlowPaint.strokeWidth = (if (isSettled) 0.11f else 0.145f) * (1f + swell * 0.28f)
+
+        innerGlowPaint.color = LineInk.withAlpha(LineInk.GlowInner, innerAlpha)
+        innerGlowPaint.strokeWidth = (if (isSettled) 0.068f else 0.088f) * (1f + swell * 0.18f)
+
+        for (idx in 0 until strokeCount) {
+            val base = idx * 3
+            val first = strokes[base]
+            val last = strokes[base + 1].coerceAtMost(gTau.lastIndex)
+            if (first >= last || first < 0) continue
+            if (!isSettled && gTau[first] > tau) break
+
+            if (isSettled || tau >= gTau[last]) {
+                val p = cached.getOrNull(idx) ?: continue
+                if (!reduced) canvas.drawPath(p, outerGlowPaint)
+                canvas.drawPath(p, innerGlowPaint)
+            } else {
+                scratchGlowPath.rewind()
+                scratchGlowPath.moveTo(gxs[first], gys[first])
+                for (v in first until last) {
+                    val t0 = gTau[v]
+                    val t1 = gTau[v + 1]
+                    if (tau >= t1) {
+                        scratchGlowPath.lineTo(gxs[v + 1], gys[v + 1])
+                    } else {
+                        val frac = if (t1 <= t0) 1f else ((tau - t0) / (t1 - t0)).coerceIn(0f, 1f)
+                        val ix = gxs[v] + (gxs[v + 1] - gxs[v]) * frac
+                        val iy = gys[v] + (gys[v + 1] - gys[v]) * frac
+                        scratchGlowPath.lineTo(ix, iy)
+                        break
+                    }
+                }
+                if (!reduced) canvas.drawPath(scratchGlowPath, outerGlowPaint)
+                canvas.drawPath(scratchGlowPath, innerGlowPaint)
+            }
+        }
+    }
+
+    private fun drawInkRuns(
+        canvas: Canvas,
+        path: InkPath,
+        tau: Float,
+        isSettled: Boolean,
+        ageFactor: Float,
+        swell: Float,
+        minHairEm: Float,
+    ) {
+        val runs = path.runs
+        val segTau = path.tau
+        val lines = path.lines
+        if (runs.isEmpty() || lines.size < 4) return
+
+        val beatScale = 1f + swell * 0.24f
+        var idx = 0
+        while (idx + 2 < runs.size) {
+            val firstSeg = runs[idx]
+            val endSegExclusive = runs[idx + 1]
+            val kind = runs[idx + 2].toByte()
+            idx += 3
+
+            if (kind == Ink.LIFT || firstSeg >= endSegExclusive) continue
+            if (!isSettled && segTau[firstSeg] >= tau) break
+
+            inkPaint.strokeWidth = when (kind) {
+                Ink.HAIR -> max(minHairEm, 0.020f * beatScale)
+                Ink.FLOURISH -> max(minHairEm, 0.036f * beatScale)
+                else -> max(minHairEm, 0.050f * beatScale)
+            }
+
+            val baseColor = when (kind) {
+                Ink.HAIR -> LineInk.Hair
+                Ink.FLOURISH -> LineInk.Flourish
+                else -> if (isSettled) LineInk.mix(LineInk.White, LineInk.Settled, 1f - ageFactor) else LineInk.White
+            }
+            inkPaint.color = LineInk.withAlpha(baseColor, if (isSettled) (0.42f + 0.58f * ageFactor) else 1f)
+
+            if (isSettled || tau >= segTau[endSegExclusive]) {
+                val segCount = endSegExclusive - firstSeg
+                canvas.drawLines(lines, firstSeg * 4, segCount * 4, inkPaint)
+            } else {
+                val activeSeg = path.segmentAt(tau).coerceIn(firstSeg, endSegExclusive - 1)
+                val fullSegs = activeSeg - firstSeg
+                if (fullSegs > 0) {
+                    canvas.drawLines(lines, firstSeg * 4, fullSegs * 4, inkPaint)
+                }
+                val sBase = activeSeg * 4
+                val frac = path.fractionIn(activeSeg, tau)
+                val x0 = lines[sBase]
+                val y0 = lines[sBase + 1]
+                val x1 = x0 + (lines[sBase + 2] - x0) * frac
+                val y1 = y0 + (lines[sBase + 3] - y0) * frac
+                canvas.drawLine(x0, y0, x1, y1, inkPaint)
+                break
+            }
+        }
+    }
+
+    private fun drawMotifOrnaments(
+        canvas: Canvas,
+        geom: SectionGeometry,
+        tau: Float,
+        isSettled: Boolean,
+        ageFactor: Float,
+        swell: Float,
+        reduced: Boolean,
+    ) {
+        // Luminous beads (pearls along flourishes).
+        val beads = geom.beads
+        var i = 0
+        while (i + 2 < beads.size) {
+            val bTau = beads[i]
+            val bx = beads[i + 1]
+            val by = beads[i + 2]
+            i += 3
+
+            if (!isSettled && tau < bTau) break
+            val reveal = if (isSettled) 1f else ((tau - bTau) / ORNAMENT_BLOOM_TAU).coerceIn(0f, 1f)
+            val radius = (0.044f + swell * 0.016f) * reveal
+
+            if (!reduced) {
+                beadPaint.color = LineInk.withAlpha(LineInk.GlowOuter, 0.34f * ageFactor * reveal)
+                canvas.drawCircle(bx, by, radius * 2.3f, beadPaint)
+            }
+            beadPaint.color = LineInk.withAlpha(LineInk.Bead, 0.92f * ageFactor * reveal)
+            canvas.drawCircle(bx, by, radius, beadPaint)
+        }
+
+        // Four-point starlight glints along flourishes.
+        val glints = geom.glints
+        var g = 0
+        while (g + 2 < glints.size) {
+            val gTau = glints[g]
+            val gx = glints[g + 1]
+            val gy = glints[g + 2]
+            g += 3
+
+            if (!isSettled && tau < gTau) break
+            val reveal = if (isSettled) 1f else ((tau - gTau) / ORNAMENT_BLOOM_TAU).coerceIn(0f, 1f)
+            val twinkle = if (reduced) 1f else (0.78f + 0.22f * sin((tau * 3.2f + g * 1.3f).toDouble()).toFloat())
+            val arm = (0.085f + swell * 0.035f) * reveal * twinkle
+
+            glintPaint.strokeWidth = 0.016f
+            glintPaint.color = LineInk.withAlpha(LineInk.Glint, 0.88f * ageFactor * reveal)
+            canvas.drawLine(gx - arm, gy, gx + arm, gy, glintPaint)
+            canvas.drawLine(gx, gy - arm, gx, gy + arm, glintPaint)
+
+            val diag = arm * 0.45f
+            glintPaint.strokeWidth = 0.011f
+            glintPaint.color = LineInk.withAlpha(LineInk.GlowInner, 0.55f * ageFactor * reveal)
+            canvas.drawLine(gx - diag, gy - diag, gx + diag, gy + diag, glintPaint)
+            canvas.drawLine(gx - diag, gy + diag, gx + diag, gy - diag, glintPaint)
+        }
+    }
+
+    private fun drawPenNib(
+        canvas: Canvas,
+        path: InkPath,
+        frame: LineFrame,
+        swell: Float,
+        reduced: Boolean,
+    ) {
+        val px = frame.penX
+        val py = frame.penY
+        val coreR = 0.044f + swell * 0.018f
+
+        if (!reduced) {
+            // Wide celestial outer bloom.
+            nibPaint.color = LineInk.withAlpha(LineInk.GlowOuter, 0.28f + swell * 0.16f)
+            canvas.drawCircle(px, py, coreR * 4.4f, nibPaint)
+
+            // Tighter inner halo.
+            nibPaint.color = LineInk.withAlpha(LineInk.GlowInner, 0.52f + swell * 0.18f)
+            canvas.drawCircle(px, py, coreR * 2.2f, nibPaint)
+
+            // Subtle directional comet tail along pen travel vector.
+            val tx = path.tangentXAt(frame.tau)
+            val ty = path.tangentYAt(frame.tau)
+            if (hypot(tx, ty) > 0.01f) {
+                val tailLen = coreR * (3.2f + swell * 1.8f)
+                inkPaint.strokeWidth = coreR * 1.15f
+                inkPaint.color = LineInk.withAlpha(LineInk.NibHot, 0.62f)
+                canvas.drawLine(px - tx * tailLen, py - ty * tailLen, px, py, inkPaint)
+            }
+        }
+
+        // White-hot nib core.
+        nibPaint.color = LineInk.NibHot
+        canvas.drawCircle(px, py, coreR, nibPaint)
     }
 
     private companion object {
-        /** Sized so the system font's x-height meets the hand's (half an em). */
-        const val TEXT_SIZE = 92f
-        const val SLANT = 0.16f
+        /** Max prepared glow path arrays kept in memory (matches LineComposition's 8-section cache). */
+        const val MAX_PREPARED_PATHS = 12
+
+        /** Extra viewport margin in em so wide glows never clip abruptly at screen edges. */
+        const val CULL_MARGIN_EM = 1.4f
+
+        /** Maximum historical sections considered for on-screen rendering. */
+        const val MAX_BACK_SECTIONS = 14
+
+        /** Pen-time span over which motif beads and glints bloom open once touched. */
+        const val ORNAMENT_BLOOM_TAU = 0.35f
     }
 }
-
-private const val PAUSED_POLL_MS = 250L
