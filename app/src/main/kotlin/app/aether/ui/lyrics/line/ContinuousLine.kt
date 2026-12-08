@@ -91,7 +91,7 @@ internal fun ContinuousLine(
             }
         }
         val current = composition ?: return@BoxWithConstraints
-        val painter = remember(density) { LinePainter(density) }
+        val painter = remember { LinePainter() }
         val frame = remember(current) { LineFrame() }
         val playhead = remember(current) { LinePlayhead() }
         val clock = remember(current) { LyricClock() }
