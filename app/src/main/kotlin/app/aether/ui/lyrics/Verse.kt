@@ -6,6 +6,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.media.audiofx.Visualizer
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
@@ -66,6 +67,7 @@ import app.aether.core.lyrics.LyricsLine
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
@@ -76,8 +78,21 @@ private data class AtmosphericParticle(
     val phase: Float,
     val speed: Float,
     val radiusDp: Float,
-    val depth: Float, // 0.2 = far background, 1.0 = mid, 2.4 = close foreground bokeh
+    val depth: Float,
     val isWarmEmber: Boolean
+)
+
+private class SmokePlume(
+    var active: Boolean = false,
+    var xFrac: Float = 0.5f,
+    var yFrac: Float = 1.1f,
+    var vx: Float = 0f,
+    var vy: Float = -0.06f,
+    var age: Float = 0f,
+    var maxAge: Float = 6.5f,
+    var baseRadius: Float = 120f,
+    var phase: Float = 0f,
+    var densityAlpha: Float = 0.25f
 )
 
 private data class CardSlot(
@@ -91,11 +106,11 @@ private data class CardSlot(
 
 // Resting spots sit on the left/right of the subject so Spider-Man stays visible in the middle.
 private val CARD_SLOTS = listOf(
-    CardSlot(xFrac = -0.31f, yFrac = -0.36f, rotY = 16f, rotX = -7f, rotZ = -4f, restScale = 0.74f),
-    CardSlot(xFrac = 0.31f, yFrac = -0.22f, rotY = -16f, rotX = -3f, rotZ = 3.5f, restScale = 0.76f),
-    CardSlot(xFrac = -0.31f, yFrac = -0.12f, rotY = 15f, rotX = 4f, rotZ = -3.5f, restScale = 0.72f),
-    CardSlot(xFrac = 0.31f, yFrac = 0.30f, rotY = -15f, rotX = 8f, rotZ = 4f, restScale = 0.74f),
-    CardSlot(xFrac = -0.31f, yFrac = 0.26f, rotY = 14f, rotX = 8f, rotZ = -3.5f, restScale = 0.72f)
+    CardSlot(xFrac = -0.31f, yFrac = -0.36f, rotY = 18f, rotX = -8f, rotZ = -4f, restScale = 0.74f),
+    CardSlot(xFrac = 0.31f, yFrac = -0.22f, rotY = -18f, rotX = -4f, rotZ = 3.5f, restScale = 0.76f),
+    CardSlot(xFrac = -0.31f, yFrac = -0.12f, rotY = 17f, rotX = 5f, rotZ = -3.5f, restScale = 0.72f),
+    CardSlot(xFrac = 0.31f, yFrac = 0.30f, rotY = -17f, rotX = 9f, rotZ = 4f, restScale = 0.74f),
+    CardSlot(xFrac = -0.31f, yFrac = 0.26f, rotY = 16f, rotX = 9f, rotZ = -3.5f, restScale = 0.72f)
 )
 
 // Where the active card flies to (fraction of height, below Spider-Man). 0f = dead center.
@@ -123,6 +138,79 @@ private fun findActiveIndex(vLines: List<VLine>, posMs: Long): Int {
 private class TiltState {
     @Volatile var x: Float = 0f
     @Volatile var y: Float = 0f
+}
+
+private class BassTriggerState {
+    @Volatile var pendingBurstStrength: Float = 0f
+}
+
+/**
+ * Listens to real-time sub-bass FFT energy (20-90 Hz) from the global audio mix.
+ * Only fires a burst when a genuinely heavy bass hit spikes well above the rolling average.
+ */
+@Composable
+private fun rememberHeavyBassDetector(playing: Boolean): BassTriggerState {
+    val state = remember { BassTriggerState() }
+
+    DisposableEffect(playing) {
+        if (!playing) return@DisposableEffect onDispose {}
+
+        var visualizer: Visualizer? = null
+        var rollingAvg = 0.25f
+        var lastTriggerMs = 0L
+
+        runCatching {
+            val v = Visualizer(0)
+            v.captureSize = Visualizer.getCaptureSizeRange()[0].coerceAtLeast(256)
+            v.setDataCaptureListener(
+                object : Visualizer.OnDataCaptureListener {
+                    override fun onWaveFormDataCapture(
+                        visualizer: Visualizer?,
+                        waveform: ByteArray?,
+                        samplingRate: Int
+                    ) = Unit
+
+                    override fun onFftDataCapture(
+                        visualizer: Visualizer?,
+                        fft: ByteArray?,
+                        samplingRate: Int
+                    ) {
+                        if (fft == null || fft.size < 12) return
+                        // Sub-bass bins (1..4)
+                        var sum = 0f
+                        for (bin in 1..4) {
+                            val r = fft[bin * 2].toFloat()
+                            val i = fft[bin * 2 + 1].toFloat()
+                            sum += hypot(r, i)
+                        }
+                        val subBass = (sum / (4f * 90f)).coerceIn(0f, 1.5f)
+                        rollingAvg = rollingAvg * 0.92f + subBass * 0.08f
+
+                        val now = System.currentTimeMillis()
+                        val isHeavyDrop = subBass > 0.78f && subBass > (rollingAvg * 1.42f)
+                        if (isHeavyDrop && (now - lastTriggerMs) > 2200L) {
+                            lastTriggerMs = now
+                            state.pendingBurstStrength = subBass.coerceIn(0.8f, 1.3f)
+                        }
+                    }
+                },
+                Visualizer.getMaxCaptureRate() / 2,
+                false,
+                true
+            )
+            v.enabled = true
+            visualizer = v
+        }
+
+        onDispose {
+            runCatching {
+                visualizer?.enabled = false
+                visualizer?.release()
+            }
+        }
+    }
+
+    return state
 }
 
 @Composable
@@ -186,7 +274,6 @@ private fun rememberParallaxTilt(): TiltState {
                     val dx = -(refX * matrix[0] + refY * matrix[3] + refZ * matrix[6])
                     val dy = -(refX * matrix[1] + refY * matrix[4] + refZ * matrix[7])
 
-                    // Slow recenter so big tilts hold their full depth range
                     refX += (matrix[2] - refX) * 0.0025f
                     refY += (matrix[5] - refY) * 0.0025f
                     refZ += (matrix[8] - refZ) * 0.0025f
@@ -195,7 +282,6 @@ private fun rememberParallaxTilt(): TiltState {
                     refY /= len
                     refZ /= len
 
-                    // High-gain gyro response
                     state.x = (dx * 3.6f).coerceIn(-1.25f, 1.25f)
                     state.y = (dy * 3.6f).coerceIn(-1.25f, 1.25f)
                 } else {
@@ -251,6 +337,7 @@ fun Verse(
     val vLines = remember(lines) { VLine.of(lines) }
     val density = LocalDensity.current.density
     val tilt = rememberParallaxTilt()
+    val bassDetector = rememberHeavyBassDetector(playing)
     val backdrop = rememberOptionalBackdrop("spiderman_bg")
 
     LaunchedEffect(Unit) {
@@ -262,6 +349,10 @@ fun Verse(
     var tiltY by remember { mutableStateOf(0f) }
     var posMs by remember { mutableStateOf(0L) }
     var activeIndex by remember { mutableStateOf(-1) }
+
+    // Reusable pool of hyper-realistic atmospheric smoke plumes (zero allocations per frame)
+    val smokePool = remember { List(32) { SmokePlume() } }
+    val smokeRng = remember { Random(777) }
 
     LaunchedEffect(vLines, playing) {
         var lastNanos = 0L
@@ -276,10 +367,48 @@ fun Verse(
 
                 timeSec += if (playing) dt else dt * 0.25f
 
-                // Ultra-snappy gyro tracking
-                val k = 1f - exp(-dt * 16f)
+                // Snappy 120fps-ready gyro tracking
+                val k = 1f - exp(-dt * 18f)
                 tiltX += (tilt.x - tiltX) * k
                 tiltY += (tilt.y - tiltY) * k
+
+                // Spawn bottom smoke plumes ONLY when a heavy bass drop triggers
+                val burst = bassDetector.pendingBurstStrength
+                if (burst > 0f) {
+                    bassDetector.pendingBurstStrength = 0f
+                    var spawned = 0
+                    val toSpawn = 10
+                    for (plume in smokePool) {
+                        if (!plume.active && spawned < toSpawn) {
+                            plume.active = true
+                            plume.xFrac = 0.08f + smokeRng.nextFloat() * 0.84f
+                            plume.yFrac = 1.06f + smokeRng.nextFloat() * 0.08f
+                            plume.vx = (smokeRng.nextFloat() - 0.5f) * 0.045f
+                            plume.vy = -(0.065f + smokeRng.nextFloat() * 0.055f) * burst
+                            plume.age = 0f
+                            plume.maxAge = 5.5f + smokeRng.nextFloat() * 3.5f
+                            plume.baseRadius = (95f + smokeRng.nextFloat() * 90f) * density
+                            plume.phase = smokeRng.nextFloat() * 6.28f
+                            plume.densityAlpha = (0.18f + smokeRng.nextFloat() * 0.14f) * burst.coerceAtMost(1.2f)
+                            spawned++
+                        }
+                    }
+                }
+
+                // Step active smoke plumes slowly upward into the lyrics
+                for (plume in smokePool) {
+                    if (plume.active) {
+                        plume.age += dt
+                        if (plume.age >= plume.maxAge) {
+                            plume.active = false
+                        } else {
+                            val drag = exp(-dt * 0.35f)
+                            plume.vy *= drag
+                            plume.xFrac += (plume.vx + sin(timeSec * 0.7f + plume.phase) * 0.018f) * dt
+                            plume.yFrac += plume.vy * dt
+                        }
+                    }
+                }
 
                 val current = positionNow()
                 posMs = current
@@ -288,10 +417,9 @@ fun Verse(
         }
     }
 
-    // Heavy multi-plane particle field: background embers, mid dust, and foreground bokeh
     val bgParticles = remember {
         val rng = Random(42)
-        List(95) {
+        List(90) {
             AtmosphericParticle(
                 xFrac = rng.nextFloat(),
                 yFrac = rng.nextFloat(),
@@ -306,7 +434,7 @@ fun Verse(
 
     val fgBokeh = remember {
         val rng = Random(99)
-        List(18) {
+        List(16) {
             AtmosphericParticle(
                 xFrac = rng.nextFloat(),
                 yFrac = rng.nextFloat(),
@@ -358,7 +486,7 @@ fun Verse(
             )
         }
 
-        // 2. Volumetric god rays + dynamic gyro-driven atmospheric lighting (GPU-heavy multi-pass)
+        // 2. Subtle diagonal god rays (~23% intensity, top-down overhead light ray turned OFF)
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -366,67 +494,34 @@ fun Verse(
         ) {
             val w = size.width
             val h = size.height
+            val originX = -w * 0.15f + tiltX * w * 0.25f
+            val originY = h * 0.12f + tiltY * h * 0.15f
 
-            // Dynamic sun/rim light source driven strongly by gyro
-            val lightX = w * 0.5f + tiltX * w * 0.45f + sin(timeSec * 0.6f) * w * 0.06f
-            val lightY = h * 0.16f + tiltY * h * 0.28f
-
-            // Volumetric radial bloom
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color(0xFFFFD580).copy(alpha = 0.28f),
-                        Color(0xFFFF6D3A).copy(alpha = 0.12f),
-                        Color.Transparent
-                    ),
-                    center = Offset(lightX, lightY),
-                    radius = w * 0.95f
-                ),
-                radius = w * 0.95f,
-                center = Offset(lightX, lightY),
-                blendMode = BlendMode.Screen
-            )
-
-            // 5 Volumetric light shafts (god rays) sweeping with gyro
-            for (i in 0 until 5) {
-                val spread = (i - 2) * 0.24f
-                val sway = sin(timeSec * 0.4f + i * 1.3f) * 0.05f
-                val rayBottomX = lightX + (spread + sway - tiltX * 0.35f) * w * 1.3f
-                val halfWidth = w * (0.10f + (i % 2) * 0.05f)
+            for (i in 0 until 3) {
+                val sway = sin(timeSec * 0.35f + i * 1.5f) * 0.04f
+                val targetX = w * (0.28f + i * 0.30f + sway - tiltX * 0.22f)
+                val halfWidth = w * (0.075f + (i % 2) * 0.03f)
 
                 val path = Path().apply {
-                    moveTo(lightX, lightY - h * 0.1f)
-                    lineTo(rayBottomX - halfWidth, h * 1.15f)
-                    lineTo(rayBottomX + halfWidth, h * 1.15f)
+                    moveTo(originX, originY + i * h * 0.06f)
+                    lineTo(targetX - halfWidth, h * 1.1f)
+                    lineTo(targetX + halfWidth, h * 1.1f)
                     close()
                 }
                 drawPath(
                     path = path,
-                    brush = Brush.verticalGradient(
+                    brush = Brush.linearGradient(
                         colors = listOf(
-                            Color(0xFFFFE0A3).copy(alpha = 0.14f),
-                            Color(0xFFFFAB40).copy(alpha = 0.05f),
+                            Color(0xFFE8EEF8).copy(alpha = 0.055f),
+                            Color(0xFFD0DCF0).copy(alpha = 0.022f),
                             Color.Transparent
                         ),
-                        startY = lightY,
-                        endY = h
+                        start = Offset(originX, originY),
+                        end = Offset(targetX, h)
                     ),
                     blendMode = BlendMode.Screen
                 )
             }
-
-            // Anamorphic horizontal lens flare streak
-            drawRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color(0xFF90CAF9).copy(alpha = 0.16f),
-                        Color.Transparent
-                    ),
-                    center = Offset(w - lightX * 0.7f, h * 0.24f + tiltY * h * 0.15f),
-                    radius = w * 0.55f
-                ),
-                blendMode = BlendMode.Screen
-            )
         }
 
         // 3. Cinematic contrast vignette
@@ -440,7 +535,7 @@ fun Verse(
                             Color(0x7A050609),
                             Color(0x16050609),
                             Color(0x4D050609),
-                            Color(0xB3040507)
+                            Color(0xB8040507)
                         )
                     )
                 )
@@ -465,11 +560,10 @@ fun Verse(
                 val glowColor = if (p.isWarmEmber) Color(0xFFFF9100) else Color(0xFFFFD180)
                 val coreColor = if (p.isWarmEmber) Color(0xFFFFF3E0) else Color(0xFFFFFFFF)
 
-                // Soft outer bloom
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            glowColor.copy(alpha = 0.42f * twinkle),
+                            glowColor.copy(alpha = 0.40f * twinkle),
                             Color.Transparent
                         ),
                         center = Offset(cx, cy),
@@ -479,9 +573,8 @@ fun Verse(
                     center = Offset(cx, cy),
                     blendMode = BlendMode.Screen
                 )
-                // Bright core
                 drawCircle(
-                    color = coreColor.copy(alpha = 0.92f * twinkle),
+                    color = coreColor.copy(alpha = 0.90f * twinkle),
                     radius = r,
                     center = Offset(cx, cy),
                     blendMode = BlendMode.Screen
@@ -489,8 +582,7 @@ fun Verse(
             }
         }
 
-        // 5. Floating 3D lyric cards — LOCKED from gyro movement!
-        // Only the specular glass reflection on the card surface reacts to gyro.
+        // 5. Floating 3D lyric cards — 120fps tuned, 3D fly-in banking, LOCKED from gyro movement
         if (vLines.isNotEmpty()) {
             BoxWithConstraints(
                 modifier = Modifier
@@ -511,13 +603,14 @@ fun Verse(
                         val isActive = index == activeIndex
                         val slot = CARD_SLOTS[index % CARD_SLOTS.size]
 
+                        // Tuned for 120fps crispness & fluid 3D momentum
                         val focusAnim = remember { Animatable(0f) }
                         LaunchedEffect(isActive) {
                             focusAnim.animateTo(
                                 targetValue = if (isActive) 1f else 0f,
                                 animationSpec = spring(
-                                    dampingRatio = if (isActive) 0.68f else 0.78f,
-                                    stiffness = if (isActive) 150f else 130f
+                                    dampingRatio = if (isActive) 0.76f else 0.82f,
+                                    stiffness = if (isActive) 220f else 175f
                                 )
                             )
                         }
@@ -527,18 +620,19 @@ fun Verse(
                         val arc = sin(fClamped * PI.toFloat())
                         val side = if (slot.xFrac < 0f) -1f else 1f
 
-                        val baseX = mix(slot.xFrac * maxW, 0f, focus) + side * arc * 18f * density
-                        val baseY = mix(slot.yFrac * maxH, FOCUS_Y_FRAC * maxH, focus) - arc * 12f * density
+                        val baseX = mix(slot.xFrac * maxW, 0f, focus) + side * arc * 24f * density
+                        val baseY = mix(slot.yFrac * maxH, FOCUS_Y_FRAC * maxH, focus) - arc * 16f * density
 
-                        val idleAmp = mix(1f, 0.2f, fClamped)
-                        val scale = mix(slot.restScale, 1.18f, focus)
+                        val idleAmp = mix(1f, 0.18f, fClamped)
+                        val scale = mix(slot.restScale, 1.20f, focus) + arc * 0.06f
                         val alpha = mix(0.58f, 1f, fClamped)
 
-                        val rotYBase = mix(slot.rotY, 0f, focus)
-                        val rotXBase = mix(slot.rotX, 0f, focus)
-                        val rotZ = mix(slot.rotZ, 0f, focus)
+                        // Deep 3D banking during the fly-in transition
+                        val rotYBase = mix(slot.rotY, 0f, focus) - side * arc * 22f
+                        val rotXBase = mix(slot.rotX, 0f, focus) + arc * 14f
+                        val rotZ = mix(slot.rotZ, 0f, focus) - side * arc * 4f
 
-                        val camDist = mix(12f, 9f, fClamped) * density
+                        val camDist = mix(11f, 7.5f, fClamped) * density
                         val cardZ = 2f + fClamped * 20f + if (isActive) 3f else 0f
 
                         val gloss = glosses.getOrNull(vLine.origin)?.takeIf { it.isNotBlank() }
@@ -560,9 +654,9 @@ fun Verse(
                                 .zIndex(cardZ)
                                 .width(250.dp)
                                 .graphicsLayer {
-                                    // Cards float gently on timeSec ONLY — zero gyro translation or rotation
-                                    val driftX = sin(timeSec * 1.0f + index * 1.6f) * 12f * idleAmp
-                                    val driftY = cos(timeSec * 0.85f + index * 1.2f) * 9f * idleAmp
+                                    // Zero gyro translation/rotation on cards
+                                    val driftX = sin(timeSec * 1.0f + index * 1.6f) * 11f * idleAmp
+                                    val driftY = cos(timeSec * 0.85f + index * 1.2f) * 8f * idleAmp
                                     translationX = baseX + driftX
                                     translationY = baseY + driftY
                                     scaleX = scale
@@ -579,7 +673,65 @@ fun Verse(
             }
         }
 
-        // 6. Foreground out-of-focus bokeh layer (extreme gyro parallax in front of cards)
+        // 6. Heavy-bass-only hyper-realistic atmospheric smoke spreading slowly from the bottom
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(25f)
+        ) {
+            val w = size.width
+            val h = size.height
+            for (plume in smokePool) {
+                if (!plume.active) continue
+                val life = (plume.age / plume.maxAge).coerceIn(0f, 1f)
+                // Smooth fade-in from bottom, long slow fade-out as it spreads through the lyrics
+                val fadeIn = (life / 0.16f).coerceIn(0f, 1f)
+                val fadeOut = (1f - ((life - 0.25f) / 0.75f).coerceIn(0f, 1f))
+                val alpha = plume.densityAlpha * fadeIn * fadeOut * fadeOut
+                if (alpha <= 0.002f) continue
+
+                val radius = plume.baseRadius * (1f + life * 1.85f)
+                val cx = plume.xFrac * w + tiltX * 48f * density
+                val cy = plume.yFrac * h + tiltY * 26f * density
+
+                // Layered multi-lobe volumetric smoke puff
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFFC8D2E0).copy(alpha = alpha),
+                            Color(0xFF8B98AB).copy(alpha = alpha * 0.45f),
+                            Color.Transparent
+                        ),
+                        center = Offset(cx, cy),
+                        radius = radius
+                    ),
+                    radius = radius,
+                    center = Offset(cx, cy),
+                    blendMode = BlendMode.Screen
+                )
+
+                // Secondary curling wisp offset for realistic turbulent smoke texture
+                val wispOffset = Offset(
+                    x = cx + cos(plume.phase + life * 3f) * radius * 0.35f,
+                    y = cy - radius * 0.22f
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFFE2E8F0).copy(alpha = alpha * 0.65f),
+                            Color.Transparent
+                        ),
+                        center = wispOffset,
+                        radius = radius * 0.72f
+                    ),
+                    radius = radius * 0.72f,
+                    center = wispOffset,
+                    blendMode = BlendMode.Screen
+                )
+            }
+        }
+
+        // 7. Foreground out-of-focus bokeh layer (extreme gyro parallax)
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -594,12 +746,12 @@ fun Verse(
                 val pulse = 0.35f + 0.65f * ((sin(timeSec * 1.8f + b.phase) + 1f) * 0.5f)
                 val r = b.radiusDp.dp.toPx()
 
-                val tint = if (b.isWarmEmber) Color(0xFFFFC107) else Color(0xFFFFE0B2)
+                val tint = if (b.isWarmEmber) Color(0xFFFFC107) else Color(0xFFE2E8F0)
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            tint.copy(alpha = 0.14f * pulse),
-                            tint.copy(alpha = 0.05f * pulse),
+                            tint.copy(alpha = 0.12f * pulse),
+                            tint.copy(alpha = 0.04f * pulse),
                             Color.Transparent
                         ),
                         center = Offset(cx, cy),
@@ -637,13 +789,13 @@ private fun LyricGlassCard(
             .background(
                 Brush.linearGradient(
                     listOf(
-                        Color(0xFF26201C).copy(alpha = mix(0.56f, 0.88f, focus)),
-                        Color(0xFF121116).copy(alpha = mix(0.48f, 0.82f, focus)),
-                        Color(0xFF2E251E).copy(alpha = mix(0.54f, 0.85f, focus))
+                        Color(0xFF1E2128).copy(alpha = mix(0.56f, 0.88f, focus)),
+                        Color(0xFF101218).copy(alpha = mix(0.48f, 0.82f, focus)),
+                        Color(0xFF1B1F27).copy(alpha = mix(0.54f, 0.85f, focus))
                     )
                 )
             )
-            // Live gyro-driven specular glass sheen (light moves across the glass, card stays still)
+            // Neutral crystal-glass specular sheen (no yellow tint)
             .drawWithContent {
                 drawContent()
                 val sx = specularX()
@@ -655,8 +807,8 @@ private fun LyricGlassCard(
                 drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            Color(0xFFFFF3D1).copy(alpha = mix(0.08f, 0.22f, focus)),
-                            Color(0xFFFFCC80).copy(alpha = mix(0.02f, 0.07f, focus)),
+                            Color.White.copy(alpha = mix(0.06f, 0.16f, focus)),
+                            Color(0xFFD6E0F0).copy(alpha = mix(0.02f, 0.05f, focus)),
                             Color.Transparent
                         ),
                         center = glareCenter,
@@ -665,13 +817,14 @@ private fun LyricGlassCard(
                     blendMode = BlendMode.Screen
                 )
             }
+            // Clean frosted-glass neutral edge (yellow edge lighting removed)
             .border(
-                width = mix(0.85f, 1.6f, focus).dp,
+                width = mix(0.75f, 1.35f, focus).dp,
                 brush = Brush.linearGradient(
                     listOf(
-                        Color(0xFFFFE5B4).copy(alpha = mix(0.32f, 0.96f, focus)),
-                        Color.White.copy(alpha = mix(0.12f, 0.30f, focus)),
-                        Color(0xFFFFB74D).copy(alpha = mix(0.22f, 0.82f, focus))
+                        Color.White.copy(alpha = mix(0.18f, 0.52f, focus)),
+                        Color.White.copy(alpha = mix(0.06f, 0.16f, focus)),
+                        Color(0xFFC8D4E6).copy(alpha = mix(0.12f, 0.34f, focus))
                     )
                 ),
                 shape = shape
@@ -692,8 +845,8 @@ private fun LyricGlassCard(
                     modifier = Modifier
                         .size(44.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xFF2B231D))
-                        .border(0.8.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(10.dp)),
+                        .background(Color(0xFF1D2028))
+                        .border(0.8.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(10.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     if (thumb != null) {
@@ -708,7 +861,7 @@ private fun LyricGlassCard(
                         BasicText(
                             text = "✦",
                             style = TextStyle(
-                                color = Color(0xFFFFD180).copy(alpha = mix(0.5f, 1f, focus)),
+                                color = Color.White.copy(alpha = mix(0.5f, 0.95f, focus)),
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -720,7 +873,7 @@ private fun LyricGlassCard(
                     BasicText(
                         text = timeLabel,
                         style = TextStyle(
-                            color = Color(0xFFFFD180).copy(alpha = 0.9f),
+                            color = Color(0xFFB8C4D8).copy(alpha = 0.85f),
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Medium
                         ),
@@ -769,9 +922,8 @@ private fun LyricGlassCard(
                 )
                 val fill = size.width * p
                 if (fill > 0f) {
-                    // Soft glow under the active bar
                     drawLine(
-                        color = Color(0xFFFFC107).copy(alpha = 0.45f),
+                        color = Color.White.copy(alpha = 0.35f),
                         start = Offset(0f, y),
                         end = Offset(fill, y),
                         strokeWidth = 6.dp.toPx(),
@@ -779,7 +931,7 @@ private fun LyricGlassCard(
                         blendMode = BlendMode.Screen
                     )
                     drawLine(
-                        brush = Brush.horizontalGradient(listOf(Color(0xFFFFD54F), Color.White)),
+                        brush = Brush.horizontalGradient(listOf(Color(0xFFC8D8F0), Color.White)),
                         start = Offset(0f, y),
                         end = Offset(fill, y),
                         strokeWidth = 2.6.dp.toPx(),
@@ -787,7 +939,7 @@ private fun LyricGlassCard(
                     )
                     drawCircle(
                         brush = Brush.radialGradient(
-                            colors = listOf(Color.White, Color(0xFFFFD54F).copy(alpha = 0f)),
+                            colors = listOf(Color.White, Color.White.copy(alpha = 0f)),
                             center = Offset(fill, y),
                             radius = 7.dp.toPx()
                         ),
