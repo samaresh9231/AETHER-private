@@ -51,6 +51,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aether.core.designsystem.art.ArtTreatment
 import app.aether.core.designsystem.art.TreatedArtwork
@@ -427,12 +428,28 @@ private fun Masthead(modifier: Modifier = Modifier, onScreen: () -> Boolean, scr
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color.Black.copy(alpha = 0.35f), 0.4f to Color.Transparent, 0.72f to Color.Black.copy(alpha = 0.55f), 1f to Color.Black)))
         }
 
-        Txt(
-            "Listen",
-            Type.Monument.copy(fontSize = Type.Monument.fontSize * 1.35f, lineHeight = Type.Monument.lineHeight * 1.35f),
-            align = TextAlign.Center,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 36.dp),
-        )
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 24.dp),
+        ) {
+            Txt(
+                "Listen",
+                Type.Monument.copy(fontSize = Type.Monument.fontSize * 1.35f, lineHeight = Type.Monument.lineHeight * 1.35f),
+                align = TextAlign.Center,
+                modifier = Modifier,
+            )
+            Spacer(Modifier.height(6.dp))
+            Txt(
+                "(made by-Samaresh.Dev)",
+                Type.Monument.copy(
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    letterSpacing = 1.4.sp,
+                ),
+                align = TextAlign.Center,
+                modifier = Modifier.alpha(0.68f),
+            )
+        }
     }
 }
 
