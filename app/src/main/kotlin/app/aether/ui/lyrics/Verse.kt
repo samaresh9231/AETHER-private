@@ -78,18 +78,16 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
 
-// AGSL Volumetric Stage Smoke Shader (Domain-Warped 5-Octave FBM)
-// Runs on GPU (Android 13+ / API 33+). Spec-safe math for Mali & Adreno GPUs.
-private const val STAGE_SMOKE_AGSL = """
+// AGSL Hyper-Realistic Beat Fire Shader (Domain-Warped FBM + Flame Tongues + Thermal Ramp)
+// Runs on GPU (Android 13+ / API 33+). Intentionally ignores gyro tilt so fire stays locked.
+private const val BEAT_FIRE_AGSL = """
 uniform float2 iResolution;
 uniform float iTime;
-uniform float iBeat;      // 0..1.2 sharp drum/bass punch
-uniform float iCloud;     // 0..1.0 lingering billowing smoke density
-uniform float2 iTilt;     // gyro wind parallax
+uniform float iSurge;     // 0..1.25 one-shot beat surge & retraction curve
 
 float hash(float2 p) {
-    p = fract(p * float2(123.34, 456.21));
-    p += dot(p, p + 45.32);
+    p = fract(p * float2(127.1, 311.7));
+    p += dot(p, p + 34.23);
     return fract(p.x * p.y);
 }
 
@@ -110,70 +108,78 @@ float fbm(float2 p) {
     float2x2 rot = float2x2(0.80, 0.60, -0.60, 0.80);
     for (int i = 0; i < 5; i++) {
         v += a * noise(p);
-        p = rot * p * 2.05 + float2(1.7, 9.2);
+        p = rot * p * 2.06 + float2(1.9, 7.4);
         a *= 0.5;
     }
     return v;
 }
 
 half4 main(float2 fragCoord) {
+    if (iSurge <= 0.005) {
+        return half4(0.0);
+    }
+
     float2 res = max(iResolution, float2(1.0, 1.0));
     float2 uv = fragCoord / res;
     // yBot: 0.0 at bottom edge, 1.0 at top edge
     float yBot = 1.0 - uv.y;
 
-    float reach = 0.42 + iCloud * 0.48 + iBeat * 0.16;
-    if (yBot > reach + 0.15) {
+    // Covers at most ~half of the display at peak surge and retracts smoothly after the beat
+    float maxReach = clamp(iSurge * 0.50, 0.0, 0.54);
+    if (yBot > maxReach + 0.14) {
         return half4(0.0);
     }
 
     float aspect = res.x / res.y;
+    // Centered coordinates with no gyro offset
     float2 p = float2((uv.x - 0.5) * aspect, yBot);
 
-    // Pressurized upward surge + gyro wind drift
-    float riseSpeed = iTime * 0.58 + iBeat * 0.38;
-    p.x -= iTilt.x * 0.18 * (0.2 + yBot);
-    p.y -= riseSpeed;
-
-    // Double domain-warping for realistic turbulent stage fog eddies
-    float2 q = float2(
-        fbm(p * 2.4 + float2(0.0, iTime * 0.22)),
-        fbm(p * 2.4 + float2(5.2, 1.3 - iTime * 0.18))
+    // Upward convective draft + curling flame tongues
+    float2 flowCoord = float2(p.x * 3.4, p.y * 4.2 - iTime * 5.2);
+    float2 warp1 = float2(
+        fbm(flowCoord + float2(0.0, -iTime * 1.4)),
+        fbm(flowCoord + float2(4.7, -iTime * 2.1))
     );
-    float2 r = float2(
-        fbm(p * 3.1 + 3.2 * q + float2(1.7, 9.2 - iTime * 0.30)),
-        fbm(p * 3.1 + 3.2 * q + float2(8.3, 2.8 + iTime * 0.25))
+    float2 warp2 = float2(
+        fbm(flowCoord * 1.55 + 2.8 * warp1 + float2(1.3, -iTime * 2.8)),
+        fbm(flowCoord * 1.55 + 2.8 * warp1 + float2(8.1, -iTime * 3.4))
     );
-    float f = fbm(p * 2.8 + 2.6 * r);
 
-    // 3 pressurized bottom stage nozzles (left, center, right)
-    float d1 = (uv.x - 0.20) * 3.8;
-    float d2 = (uv.x - 0.50) * 3.4;
-    float d3 = (uv.x - 0.80) * 3.8;
-    float n1 = exp(-(d1 * d1));
-    float n2 = exp(-(d2 * d2));
-    float n3 = exp(-(d3 * d3));
-    float nozzleMask = clamp(0.45 + 0.75 * max(n2, max(n1, n3)), 0.0, 1.2);
+    // Taper flame width upward and pinch toward individual tongues near the tip
+    float heightNorm = yBot / max(maxReach, 0.001);
+    float xSpread = mix(1.0, 0.58, clamp(heightNorm, 0.0, 1.0));
+    float flameTurb = fbm(float2(p.x * 4.2 * xSpread, p.y * 5.5 - iTime * 6.4) + 2.4 * warp2);
 
-    // Spec-safe vertical falloff (thick at bottom, curling wisps into lyrics)
-    float verticalMask = 1.0 - smoothstep(0.0, max(reach, 0.01), yBot);
-    verticalMask = verticalMask * verticalMask;
+    // Multi-burner base distribution across bottom edge
+    float burner1 = exp(-pow((uv.x - 0.22) * 3.6, 2.0));
+    float burner2 = exp(-pow((uv.x - 0.50) * 3.1, 2.0));
+    float burner3 = exp(-pow((uv.x - 0.78) * 3.6, 2.0));
+    float baseProfile = clamp(0.55 + 0.65 * max(burner2, max(burner1, burner3)), 0.35, 1.25);
 
-    float density = smoothstep(0.28, 0.82, f) * verticalMask * nozzleMask;
-    float intensity = clamp(iCloud * 0.88 + iBeat * 0.68, 0.0, 1.35);
-    density *= intensity;
+    // Retracting vertical envelope: pulls back toward bottom edge as iSurge drops
+    float verticalMask = 1.0 - smoothstep(0.08, max(maxReach, 0.01), yBot);
+    verticalMask = pow(verticalMask, 1.35);
 
-    // Volumetric backlit shading: deep silver-blue core + bright stage-lit rim on beats
-    float rim = smoothstep(0.42, 0.90, f * r.x + iBeat * 0.38);
-    float3 shadowCol = float3(0.32, 0.38, 0.48);
-    float3 litCol = float3(0.88, 0.92, 0.99);
-    float3 col = mix(shadowCol, litCol, rim);
+    float heat = (flameTurb * 1.18 + 0.22 * warp2.x) * verticalMask * baseProfile * iSurge;
+    if (heat <= 0.03) {
+        return half4(0.0);
+    }
 
-    // Pressurized nozzle flash on kick hits
-    float nozzleFlash = exp(-yBot * 7.5) * iBeat * nozzleMask * 0.48;
-    col += float3(0.95, 0.97, 1.0) * nozzleFlash;
+    // Realistic blackbody-inspired fire gradient: deep crimson -> orange -> bright gold -> white-hot base
+    float3 deepRed = float3(0.58, 0.05, 0.01);
+    float3 flameOrange = float3(1.00, 0.32, 0.02);
+    float3 brightGold = float3(1.00, 0.76, 0.18);
+    float3 whiteCore = float3(1.00, 0.96, 0.80);
 
-    float alpha = clamp(density * 0.90 + nozzleFlash * 0.50, 0.0, 0.92);
+    float3 col = mix(deepRed, flameOrange, smoothstep(0.10, 0.36, heat));
+    col = mix(col, brightGold, smoothstep(0.36, 0.66, heat));
+    col = mix(col, whiteCore, smoothstep(0.66, 0.96, heat));
+
+    // Hotter core near the bottom edge
+    float bottomCore = exp(-yBot * 8.5) * iSurge;
+    col = mix(col, whiteCore, clamp(bottomCore * 0.55, 0.0, 0.75));
+
+    float alpha = clamp(smoothstep(0.05, 0.55, heat) * 0.94, 0.0, 0.95);
     return half4(col * alpha, alpha);
 }
 """
@@ -476,9 +482,9 @@ fun Verse(
         }
     }
 
-    val smokeShader = remember {
+    val fireShader = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            runCatching { RuntimeShader(STAGE_SMOKE_AGSL) }.getOrNull()
+            runCatching { RuntimeShader(BEAT_FIRE_AGSL) }.getOrNull()
         } else {
             null
         }
@@ -496,8 +502,8 @@ fun Verse(
     var tiltY by remember { mutableFloatStateOf(0f) }
     var posMs by remember { mutableLongStateOf(0L) }
     var activeIndex by remember { mutableIntStateOf(-1) }
-    var beatImpulse by remember { mutableFloatStateOf(0f) }
-    var smokeCloud by remember { mutableFloatStateOf(0f) }
+    // One-shot beat surge: shoots up from bottom on beat and retracts smoothly
+    var fireSurge by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(vLines, playing) {
         var lastNanos = 0L
@@ -524,27 +530,24 @@ fun Verse(
                 val idx = findActiveIndex(vLines, current)
                 activeIndex = idx
 
-                // 1. Live audio beat hit (when Visualizer receives real audio)
+                // 1. Trigger once per beat hit (when Visualizer receives real audio)
                 val liveHit = beatDetector.liveHitStrength
                 if (liveHit > 0f) {
                     beatDetector.liveHitStrength = 0f
-                    beatImpulse = maxOf(beatImpulse, liveHit.coerceAtMost(1.2f))
-                    smokeCloud = (smokeCloud + 0.55f * liveHit).coerceAtMost(1.0f)
+                    fireSurge = maxOf(fireSurge, liveHit.coerceIn(0.75f, 1.25f))
                 } else if (playing && !beatDetector.hasRealAudioSignal && idx in fastLineFlags.indices) {
-                    // 2. Automatic rhythmic beat-clock fallback on fast/drop sections if Visualizer is blocked
+                    // 2. Fallback beat trigger on fast/drop lyric sections
                     if (fastLineFlags[idx]) {
                         val beatSlot = current / 484L
                         if (beatSlot != lastFallbackBeatSlot) {
                             lastFallbackBeatSlot = beatSlot
-                            beatImpulse = 1.0f
-                            smokeCloud = (smokeCloud + 0.42f).coerceAtMost(1.0f)
+                            fireSurge = maxOf(fireSurge, 1.05f)
                         }
                     }
                 }
 
-                // Fast punch decay for beat flash, slow lingering decay for billowing smoke
-                beatImpulse *= exp(-dt * 5.2f)
-                smokeCloud *= exp(-dt * 0.52f)
+                // Smooth retraction back down after the beat finishes
+                fireSurge *= exp(-dt * 6.4f)
             }
         }
     }
@@ -803,35 +806,37 @@ fun Verse(
             }
         }
 
-        // 6. Hyper-Realistic Volumetric Stage Smoke (AGSL Fluid Shader on Android 13+)
+        // 6. Hyper-Realistic One-Shot Beat Fire (from bottom edge, up to ~half display, NO gyro movement)
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(25f)
         ) {
-            if (smokeCloud <= 0.01f && beatImpulse <= 0.01f) return@Canvas
+            val surge = fireSurge.coerceIn(0f, 1.25f)
+            if (surge <= 0.01f) return@Canvas
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && smokeShader != null) {
-                smokeShader.setFloatUniform("iResolution", size.width, size.height)
-                smokeShader.setFloatUniform("iTime", timeSec)
-                smokeShader.setFloatUniform("iBeat", beatImpulse.coerceIn(0f, 1.2f))
-                smokeShader.setFloatUniform("iCloud", smokeCloud.coerceIn(0f, 1.0f))
-                smokeShader.setFloatUniform("iTilt", tiltX, tiltY)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && fireShader != null) {
+                fireShader.setFloatUniform("iResolution", size.width, size.height)
+                fireShader.setFloatUniform("iTime", timeSec)
+                fireShader.setFloatUniform("iSurge", surge)
                 drawRect(
-                    brush = ShaderBrush(smokeShader),
+                    brush = ShaderBrush(fireShader),
                     blendMode = BlendMode.Screen
                 )
             } else {
-                // Soft volumetric fog fallback for Android 12 and below
-                val alpha = (smokeCloud * 0.45f + beatImpulse * 0.25f).coerceIn(0f, 0.75f)
+                // Smooth retracting flame fallback for Android 12 and below
+                val reachHeight = size.height * (surge * 0.48f).coerceIn(0f, 0.52f)
+                val topY = (size.height - reachHeight).coerceAtLeast(size.height * 0.48f)
+                val alpha = (surge * 0.85f).coerceIn(0f, 0.9f)
                 drawRect(
                     brush = Brush.verticalGradient(
                         colors = listOf(
                             Color.Transparent,
-                            Color(0xFF9FB0C8).copy(alpha = alpha * 0.35f),
-                            Color(0xFFE4ECF7).copy(alpha = alpha)
+                            Color(0xFFFF3D00).copy(alpha = alpha * 0.45f),
+                            Color(0xFFFF9100).copy(alpha = alpha * 0.75f),
+                            Color(0xFFFFEA00).copy(alpha = alpha)
                         ),
-                        startY = size.height * (0.45f - smokeCloud * 0.25f),
+                        startY = topY,
                         endY = size.height
                     ),
                     blendMode = BlendMode.Screen
