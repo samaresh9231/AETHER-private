@@ -39,6 +39,8 @@ import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -240,27 +242,27 @@ private fun Untimed(lines: List<String>, modifier: Modifier) {
     }
 }
 
-// Realistic stellar spectral classes (O/B blue-white, A white, F/G ivory, K pale amber).
+// Jewel-like astrophotography spectral palette (ice blue, periwinkle, pearl white, champagne, rose-quartz).
 private val SpectralPalette = listOf(
-    Color(0xFFA8C7FF), // B-type blue-white
-    Color(0xFFD5E4FF), // A-type cool white
-    Color(0xFFF7F9FF), // A/F pure white
-    Color(0xFFFFF4DC), // G-type warm white
-    Color(0xFFFFD9B0), // K-type pale gold
+    Color(0xFF9EC4FF), // B-type ice sapphire
+    Color(0xFFC9DCFF), // A-type cool pearl
+    Color(0xFFF8FAFF), // F-type pure starlight
+    Color(0xFFFFF0D4), // G-type warm champagne
+    Color(0xFFFFD0B5), // K-type soft rose-gold
 )
 
 private fun pickSpectralColor(rnd: Random): Color {
     val roll = rnd.nextFloat()
     return when {
-        roll < 0.22f -> SpectralPalette[0]
-        roll < 0.48f -> SpectralPalette[1]
+        roll < 0.24f -> SpectralPalette[0]
+        roll < 0.50f -> SpectralPalette[1]
         roll < 0.76f -> SpectralPalette[2]
         roll < 0.91f -> SpectralPalette[3]
         else -> SpectralPalette[4]
     }
 }
 
-/** A word's star with realistic spectral tint, apparent magnitude, and subtle orbital phase. */
+/** A word's star with spectral tint, apparent magnitude, curve curvature bias, and orbital phase. */
 private class Star(
     val at: Offset,
     val word: String,
@@ -269,10 +271,18 @@ private class Star(
     val spectral: Color,
     val magnitude: Float,
     val phase: Float,
+    val arcBow: Float,
 )
 
-/** A line's constellation: its stars, centre, and active time window. */
-private class Figure(val centre: Offset, val stars: List<Star>, val start: Long, val end: Long)
+/** A line's constellation: its stars, centre, safe fit scale, astrolabe radius, and active time window. */
+private class Figure(
+    val centre: Offset,
+    val stars: List<Star>,
+    val start: Long,
+    val end: Long,
+    val fitScale: Float,
+    val ringRadius: Float,
+)
 
 private fun chart(lines: List<LyricsLine>, w: Float, h: Float, japanese: Boolean?): List<Figure> {
     val figures = ArrayList<Figure>()
@@ -287,28 +297,67 @@ private fun chart(lines: List<LyricsLine>, w: Float, h: Float, japanese: Boolean
         val end = WordTiming.end(line, next)
         val rnd = Random(i * 7919 + 17)
         if (n > 0) {
-            heading = (heading + (rnd.nextFloat() - 0.5f) * 2.1f).coerceIn(-1.25f, 1.25f)
-            centre += Offset(cos(heading), sin(heading) * 0.85f) * (w * 0.95f)
+            heading = (heading + (rnd.nextFloat() - 0.5f) * 1.85f).coerceIn(-1.15f, 1.15f)
+            centre += Offset(cos(heading), sin(heading) * 0.78f) * (w * 0.92f)
         }
+
         val k = units.size
-        val spread = min(w * 0.74f, k * w * 0.15f)
-        var y = 0f
+        // Weight horizontal spacing by character count so longer words never crowd neighboring stars
+        val weights = units.map { (it.text.length.coerceIn(2, 11) * 0.65f + 2.4f) }
+        val totalWeight = weights.sum().coerceAtLeast(1f)
+        val maxSpan = w * 0.78f
+        val idealSpan = min(maxSpan, max(w * 0.24f, totalWeight * w * 0.036f))
+
+        // Choose a clean celestial asterism archetype per line (graceful arc, S-wave, crown, or chevron)
+        val archetype = i % 4
+        val archDirection = if (rnd.nextBoolean()) 1f else -1f
+        val archAmp = h * (0.085f + rnd.nextFloat() * 0.045f)
+
+        var accumWeight = 0f
+        val rawOffsets = units.mapIndexed { j, _ ->
+            val frac = if (k == 1) 0.5f else (accumWeight + weights[j] * 0.5f) / totalWeight
+            accumWeight += weights[j]
+            val nx = (frac - 0.5f) * 2f // -1..1
+            val x = if (k == 1) 0f else nx * (idealSpan * 0.5f) + (rnd.nextFloat() - 0.5f) * w * 0.018f
+            val baseCurve = when (archetype) {
+                0 -> archDirection * (1f - nx * nx) * archAmp // Gentle celestial dome / bowl
+                1 -> archDirection * sin(nx * PI.toFloat()) * (archAmp * 0.85f) // Graceful S-wave
+                2 -> archDirection * (abs(nx) * 1.15f - 0.55f) * archAmp // V-chevron / Lyra wing
+                else -> archDirection * cos(nx * PI.toFloat() * 0.65f) * archAmp * 0.8f // Soft horizon arc
+            }
+            val jitterY = if (k == 1) 0f else (rnd.nextFloat() - 0.5f) * h * 0.028f
+            Offset(x, (baseCurve + jitterY).coerceIn(-h * 0.16f, h * 0.16f))
+        }
+
+        // Re-center offsets cleanly around geometric centroid so camera framing stays balanced
+        val meanX = rawOffsets.map { it.x }.average().toFloat()
+        val meanY = rawOffsets.map { it.y }.average().toFloat()
+        val centeredOffsets = rawOffsets.map { Offset(it.x - meanX, it.y - meanY) }
+
+        var maxRadius = w * 0.16f
         val stars = units.mapIndexed { j, unit ->
-            val x = if (k == 1) 0f else -spread / 2f + spread * j / (k - 1) + (rnd.nextFloat() - 0.5f) * w * 0.05f
-            y = (y + (rnd.nextFloat() - 0.5f) * h * 0.16f).coerceIn(-h * 0.17f, h * 0.17f)
+            val rel = centeredOffsets[j]
+            maxRadius = max(maxRadius, hypot(rel.x, rel.y))
             val reading = japanese?.let { Romaniser.romanise(unit.text, it) } ?: unit.text
             val spectral = pickSpectralColor(rnd)
-            val magnitude = 0.88f + rnd.nextFloat() * 0.34f
+            val magnitude = 0.90f + rnd.nextFloat() * 0.34f
             val phase = rnd.nextFloat() * (2f * PI.toFloat())
-            Star(centre + Offset(x, y), unit.text, unit.startMs, reading, spectral, magnitude, phase)
+            val arcBow = (if (j % 2 == 0) 1f else -1f) * (0.09f + rnd.nextFloat() * 0.07f)
+            Star(centre + rel, unit.text, unit.startMs, reading, spectral, magnitude, phase, arcBow)
         }
-        figures += Figure(centre, stars, line.startMs, end)
+
+        // Slightly zoom out on wide multi-word lines so edge words never clip behind margins
+        val horizontalExtent = (centeredOffsets.maxOfOrNull { abs(it.x) } ?: 0f) + w * 0.12f
+        val fitScale = (w * 0.46f / horizontalExtent.coerceAtLeast(1f)).coerceIn(0.84f, 1.04f)
+        val ringRadius = (maxRadius * 1.24f).coerceIn(w * 0.18f, w * 0.42f)
+
+        figures += Figure(centre, stars, line.startMs, end, fitScale, ringRadius)
         n++
     }
     return figures
 }
 
-/** Multi-depth background stars with realistic atmospheric scintillation. */
+/** Multi-depth background stars with realistic atmospheric scintillation and soft foreground bokeh. */
 private class SkyStar(
     val x: Float,
     val y: Float,
@@ -320,6 +369,7 @@ private class SkyStar(
     val freq1: Float,
     val freq2: Float,
     val bright: Boolean,
+    val bokeh: Boolean = false,
 )
 
 /** Deep-space Milky Way / nebula dust cloud anchored at slow parallax. */
@@ -332,12 +382,12 @@ private class NebulaCloud(
     val color: Color,
 )
 
-private val CameraSpring = FluidSpring(1.15f, 0.78f)
-private val ZoomSpring = FluidSpring(0.7f, 0.82f)
-private val PopSpring = FluidSpring(0.52f, 0.62f)
+private val CameraSpring = FluidSpring(1.18f, 0.84f)
+private val ZoomSpring = FluidSpring(0.75f, 0.85f)
+private val PopSpring = FluidSpring(0.50f, 0.66f)
 private val BloomSpring = FluidSpring(0.38f, 0.82f)
 private val FadeSpring = FluidSpring(0.34f, 1f)
-private val DrawSpring = FluidSpring(0.5f, 1f)
+private val DrawSpring = FluidSpring(0.52f, 1f)
 private val DimSpring = FluidSpring(0.95f, 1f)
 
 private data class LabelKey(val big: Boolean, val text: String)
@@ -346,14 +396,16 @@ private data class LabelKey(val big: Boolean, val text: String)
  * Pre-rendered optical astrophotography sprites stamped with additive light:
  * - [cross]: sharp primary + faint 45-degree secondary diffraction spikes with Airy disk core
  * - [glow]: multi-stop atmospheric corona around active stars and lyrics
- * - [core]: crisp pinpoint stellar core for bright background stars and line sparks
- * - [nebula]: ultra-soft cosmic dust puff for the Milky Way backdrop
+ * - [core]: crisp pinpoint stellar core for bright background stars and travelling light beads
+ * - [nebula]: ultra-soft cosmic dust puff for the Milky Way backdrop and foreground bokeh
+ * - [shadow]: dark radial backdrop for crisp lyric readability over bright stars
  */
 private class Sprites(
     val cross: ImageBitmap,
     val glow: ImageBitmap,
     val core: ImageBitmap,
     val nebula: ImageBitmap,
+    val shadow: ImageBitmap,
 )
 
 private fun makeSprites(density: Density): Sprites {
@@ -365,11 +417,10 @@ private fun makeSprites(density: Density): Sprites {
 
     val cross = paint(256) {
         val r = size.minDimension / 2f
-        // Faint atmospheric optical halo
         drawCircle(
             Brush.radialGradient(
-                0f to Color.White.copy(alpha = 0.95f),
-                0.08f to Color(0xFFDCEBFF).copy(alpha = 0.65f),
+                0f to Color.White.copy(alpha = 0.96f),
+                0.08f to Color(0xFFDCEBFF).copy(alpha = 0.66f),
                 0.24f to Color(0xFF9BBFFF).copy(alpha = 0.16f),
                 0.55f to Color(0xFF6B8FD9).copy(alpha = 0.03f),
                 1f to Color.Transparent,
@@ -378,13 +429,10 @@ private fun makeSprites(density: Density): Sprites {
             ),
             radius = r,
         )
-        // Subtle 45-degree secondary diffraction spikes (telescope spider vanes)
         rotate(45f, pivot = center) {
             drawLightCross(intensity = 0.34f, centre = center, extent = size.minDimension * 0.62f)
         }
-        // Primary AETHER diffraction cross
         drawLightCross(intensity = 1f, centre = center, extent = size.minDimension)
-        // Hot incandescent Airy core
         drawCircle(
             Brush.radialGradient(
                 0f to Color.White,
@@ -442,7 +490,21 @@ private fun makeSprites(density: Density): Sprites {
         )
     }
 
-    return Sprites(cross, glow, core, nebula)
+    val shadow = paint(128) {
+        val r = size.minDimension / 2f
+        drawCircle(
+            Brush.radialGradient(
+                0f to Color(0xFF030509).copy(alpha = 0.82f),
+                0.52f to Color(0xFF030509).copy(alpha = 0.42f),
+                1f to Color.Transparent,
+                center = center,
+                radius = r,
+            ),
+            radius = r,
+        )
+    }
+
+    return Sprites(cross, glow, core, nebula, shadow)
 }
 
 private fun DrawScope.stamp(
@@ -452,6 +514,7 @@ private fun DrawScope.stamp(
     alpha: Float,
     stretch: Float = 1f,
     tint: Color? = null,
+    blendMode: BlendMode = BlendMode.Plus,
 ) {
     if (alpha <= 0.004f || extent <= 0.5f) return
     val sx = extent * stretch / image.width
@@ -464,7 +527,7 @@ private fun DrawScope.stamp(
             image = image,
             alpha = alpha.coerceAtMost(1f),
             colorFilter = tint?.let { ColorFilter.tint(it, BlendMode.Modulate) },
-            blendMode = BlendMode.Plus,
+            blendMode = blendMode,
         )
     }
 }
@@ -486,11 +549,10 @@ private fun Constellations(
         val h = constraints.maxHeight.toFloat()
         val figures = remember(lines, w, h, japanese) { chart(lines, w, h, japanese) }
 
-        // 3-layer starfield: deep pinpoint dust, mid colored stars, and bright foreground beacons.
+        // 4-layer starfield: deep pinpoint dust, mid spectral stars, bright beacons, and soft foreground bokeh.
         val skyStars = remember(w, h) {
             val rnd = Random(2026)
             buildList {
-                // Far deep field (130 tiny faint stars)
                 repeat(130) {
                     add(
                         SkyStar(
@@ -507,7 +569,6 @@ private fun Constellations(
                         )
                     )
                 }
-                // Mid field (85 medium spectral stars)
                 repeat(85) {
                     add(
                         SkyStar(
@@ -524,7 +585,6 @@ private fun Constellations(
                         )
                     )
                 }
-                // Bright foreground stars (20 with subtle diffraction flare)
                 repeat(20) {
                     add(
                         SkyStar(
@@ -541,24 +601,43 @@ private fun Constellations(
                         )
                     )
                 }
+                // Soft out-of-focus foreground bokeh stars for optical depth
+                repeat(10) {
+                    add(
+                        SkyStar(
+                            x = rnd.nextFloat() * w,
+                            y = rnd.nextFloat() * h,
+                            r = 14f + rnd.nextFloat() * 18f,
+                            a = 0.045f + rnd.nextFloat() * 0.045f,
+                            depth = 0.58f,
+                            color = pickSpectralColor(rnd),
+                            phase = rnd.nextFloat() * 6.283f,
+                            freq1 = 0.35f + rnd.nextFloat() * 0.45f,
+                            freq2 = 0.8f + rnd.nextFloat() * 0.6f,
+                            bright = false,
+                            bokeh = true,
+                        )
+                    )
+                }
             }
         }
 
-        // Subtle deep-space Milky Way nebula clouds
         val nebulae = remember(w, h) {
             val base = max(w, h)
             listOf(
-                NebulaCloud(w * 0.22f, h * 0.32f, base * 0.85f, 1.55f, 0.075f, Color(0xFF1A2F5C)),
-                NebulaCloud(w * 0.76f, h * 0.58f, base * 0.95f, 1.4f, 0.065f, Color(0xFF281F4D)),
-                NebulaCloud(w * 0.50f, h * 0.45f, base * 0.78f, 1.8f, 0.045f, Color(0xFF1F3B52)),
-                NebulaCloud(w * 0.15f, h * 0.78f, base * 0.70f, 1.35f, 0.042f, Color(0xFF3A293F)),
-                NebulaCloud(w * 0.84f, h * 0.20f, base * 0.65f, 1.5f, 0.052f, Color(0xFF17274A)),
+                NebulaCloud(w * 0.22f, h * 0.32f, base * 0.85f, 1.55f, 0.08f, Color(0xFF1A2F5C)),
+                NebulaCloud(w * 0.76f, h * 0.58f, base * 0.95f, 1.4f, 0.07f, Color(0xFF281F4D)),
+                NebulaCloud(w * 0.50f, h * 0.45f, base * 0.78f, 1.8f, 0.05f, Color(0xFF1F3B52)),
+                NebulaCloud(w * 0.15f, h * 0.78f, base * 0.70f, 1.35f, 0.045f, Color(0xFF3A293F)),
+                NebulaCloud(w * 0.84f, h * 0.20f, base * 0.65f, 1.5f, 0.055f, Color(0xFF17274A)),
             )
         }
 
         val labels = remember(lines) { HashMap<LabelKey, TextLayoutResult>() }
         val density = LocalDensity.current
         val sprites = remember(density) { makeSprites(density) }
+        val curvePath = remember { Path() }
+        val curveMeasure = remember { PathMeasure() }
 
         var clock by remember { mutableLongStateOf(position.value) }
         val camera = remember(figures) { FluidPoint(figures.firstOrNull()?.centre ?: Offset.Zero, CameraSpring) }
@@ -595,18 +674,29 @@ private fun Constellations(
                     }
                 }
 
-                val target = figures.getOrNull(current)?.centre ?: Offset.Zero
+                // Smoothly blend constellation center with a subtle 22% camera bias toward the currently singing star
+                val activeFig = figures.getOrNull(current)
+                val activeStar = activeFig?.stars?.lastOrNull { it.start <= clock }
+                val target = if (activeFig != null) {
+                    val wordBias = if (activeStar != null) (activeStar.at - activeFig.centre) * 0.22f else Offset.Zero
+                    activeFig.centre + wordBias
+                } else {
+                    Offset.Zero
+                }
+                val baseFit = activeFig?.fitScale ?: 1f
+
                 if (reduce) {
                     camera.snap(target)
                 } else if (jumped) {
                     camera.snap(target)
-                    zoom.retarget(1f)
+                    zoom.retarget(baseFit)
                     zoom.step(dt)
                 } else {
                     camera.retarget(target)
                     camera.step(dt)
                     val speed = hypot(camera.velocity.x, camera.velocity.y)
-                    zoom.retarget(1f - (speed / (w * 3.1f)).coerceIn(0f, 0.15f))
+                    val travelDip = (speed / (w * 3.4f)).coerceIn(0f, 0.13f)
+                    zoom.retarget(baseFit - travelDip)
                     zoom.step(dt)
                 }
                 frame++
@@ -619,28 +709,28 @@ private fun Constellations(
             val t = clock
             val cam = camera.value
             val k = if (reduce) 1f else zoom.value
-            val focus = Offset(size.width / 2f, size.height * 0.47f)
+            val focus = Offset(size.width / 2f, size.height * 0.48f)
             val origin = focus - cam
 
-            // 1. Deep atmospheric night-sky backdrop (subtle cosmic navy core fading to obsidian edges)
+            // 1. Deep atmospheric night-sky backdrop
             drawRect(
                 Brush.radialGradient(
-                    0f to Color(0xFF070B14),
-                    0.58f to Color(0xFF030509),
+                    0f to Color(0xFF080D18),
+                    0.56f to Color(0xFF03050A),
                     1f to Color.Black,
                     center = focus,
                     radius = max(size.width, size.height) * 0.85f,
                 )
             )
 
-            // 2. Ultra-slow Milky Way nebula clouds (0.06x parallax)
+            // 2. Ultra-slow Milky Way nebula clouds
             nebulae.forEach { n ->
                 val px = ((n.x - cam.x * 0.06f) % size.width + size.width) % size.width
                 val py = ((n.y - cam.y * 0.06f) % size.height + size.height) % size.height
                 stamp(sprites.nebula, Offset(px, py), n.extent, n.alpha, stretch = n.stretch, tint = n.color)
             }
 
-            // 3. Multi-depth parallax starfield with realistic dual-frequency scintillation
+            // 3. Multi-depth parallax starfield + foreground bokeh
             skyStars.forEach { d ->
                 val px = ((d.x - cam.x * d.depth) % size.width + size.width) % size.width
                 val py = ((d.y - cam.y * d.depth) % size.height + size.height) % size.height
@@ -653,15 +743,17 @@ private fun Constellations(
                 }
                 val alpha = (d.a * twinkle).coerceIn(0f, 1f)
                 val pos = Offset(px, py)
-                if (d.bright) {
-                    stamp(sprites.cross, pos, (9.dp.toPx() + d.r * 3.5f) * (0.85f + 0.25f * twinkle), alpha * 0.55f, tint = d.color)
-                    stamp(sprites.core, pos, d.r * 4.5f, alpha * 0.85f, tint = d.color)
-                } else {
-                    drawCircle(d.color.copy(alpha = alpha), radius = d.r, center = pos)
+                when {
+                    d.bokeh -> stamp(sprites.glow, pos, d.r * 2f, alpha, tint = d.color)
+                    d.bright -> {
+                        stamp(sprites.cross, pos, (9.dp.toPx() + d.r * 3.5f) * (0.85f + 0.25f * twinkle), alpha * 0.55f, tint = d.color)
+                        stamp(sprites.core, pos, d.r * 4.5f, alpha * 0.85f, tint = d.color)
+                    }
+                    else -> drawCircle(d.color.copy(alpha = alpha), radius = d.r, center = pos)
                 }
             }
 
-            // 4. Ambient shooting star (one brief streak every ~8.5 seconds)
+            // 4. Ambient shooting star
             if (!reduce && playing) {
                 drawShootingStar(seconds, sprites)
             }
@@ -693,14 +785,37 @@ private fun Constellations(
                     val f = figures[fi]
                     val alpha = when {
                         fi == current -> 1f
-                        fi == current - 1 -> 1f - 0.72f * DimSpring.progress(t - figures[current].start)
-                        fi < current -> 0.28f / (current - fi)
+                        fi == current - 1 -> 1f - 0.74f * DimSpring.progress(t - figures[current].start)
+                        fi < current -> 0.26f / (current - fi)
                         else -> 0f
                     }
                     if (alpha <= 0.01f) continue
-                    drawFigure(f, fi == current, t, seconds, reduce, alpha, origin, measurer, labels, sprites)
+                    drawFigure(
+                        f = f,
+                        live = fi == current,
+                        t = t,
+                        seconds = seconds,
+                        reduceMotion = reduce,
+                        alpha = alpha,
+                        origin = origin,
+                        measurer = measurer,
+                        labels = labels,
+                        sprites = sprites,
+                        curvePath = curvePath,
+                        curveMeasure = curveMeasure,
+                    )
                 }
             }
+
+            // 6. Top & bottom atmospheric obsidian vignette so stars melt smoothly beneath header/footer
+            drawRect(
+                Brush.verticalGradient(
+                    0.0f to Ink.Black,
+                    0.13f to Color.Transparent,
+                    0.87f to Color.Transparent,
+                    1.0f to Ink.Black,
+                )
+            )
         }
     }
 }
@@ -745,7 +860,16 @@ private fun DrawScope.drawShootingStar(seconds: Float, sprites: Sprites) {
     stamp(sprites.core, head, 10.dp.toPx(), 0.75f * fade, tint = Color(0xFFDCEBFF))
 }
 
-/** One constellation at [t]: spectral-blended light filaments, diffraction stars, optical halos, and crisp lyrics. */
+/** Evaluates quadratic Bezier point at parameter [u] in 0..1. */
+private fun quadPoint(a: Offset, control: Offset, b: Offset, u: Float): Offset {
+    val inv = 1f - u
+    return Offset(
+        x = inv * inv * a.x + 2f * inv * u * control.x + u * u * b.x,
+        y = inv * inv * a.y + 2f * inv * u * control.y + u * u * b.y,
+    )
+}
+
+/** One constellation at [t]: curved star-atlas filaments, astrolabe ring, diffraction stars, and crisp lyrics. */
 private fun DrawScope.drawFigure(
     f: Figure,
     live: Boolean,
@@ -757,81 +881,126 @@ private fun DrawScope.drawFigure(
     measurer: TextMeasurer,
     labels: HashMap<LabelKey, TextLayoutResult>,
     sprites: Sprites,
+    curvePath: Path,
+    curveMeasure: PathMeasure,
 ) {
     val shown = if (live) f.stars.count { it.start <= t } else f.stars.size
     if (shown == 0) return
 
-    // Subtle lock-in energy pulse across the whole constellation once the line completes
     val completed = !live || t >= f.end
     val lockPulse = if (completed && !reduceMotion) {
         val sinceEnd = (t - f.end).coerceAtLeast(0L)
-        if (sinceEnd < 750L) sin((sinceEnd / 750f) * PI.toFloat()) * 0.38f else 0f
+        if (sinceEnd < 780L) sin((sinceEnd / 780f) * PI.toFloat()) * 0.36f else 0f
     } else 0f
 
-    val glowWidth = (7.dp + 3.dp * lockPulse).toPx()
-    val lineWidth = (1.1.dp + 0.6.dp * lockPulse).toPx()
+    val glowWidth = (7.5.dp + 3.dp * lockPulse).toPx()
+    val lineWidth = (1.15.dp + 0.55.dp * lockPulse).toPx()
+
+    // Subtle vintage astrolabe ring framing the constellation's center of gravity
+    val figCenter = origin + f.centre
+    val ringAlpha = (if (live) 0.055f + lockPulse * 0.05f else 0.025f) * alpha
+    if (ringAlpha > 0.004f) {
+        drawCircle(
+            color = Color(0xFFA8C7FF).copy(alpha = ringAlpha),
+            radius = f.ringRadius,
+            center = figCenter,
+            style = Stroke(width = 0.75.dp.toPx()),
+            blendMode = BlendMode.Plus,
+        )
+    }
 
     fun starPos(idx: Int): Offset {
         val s = f.stars[idx]
         val drift = if (reduceMotion) Offset.Zero else Offset(
-            x = sin(seconds * 0.65f + s.phase) * 1.3.dp.toPx(),
-            y = cos(seconds * 0.52f + s.phase * 1.2f) * 1.3.dp.toPx(),
+            x = sin(seconds * 0.62f + s.phase) * 1.25.dp.toPx(),
+            y = cos(seconds * 0.50f + s.phase * 1.2f) * 1.25.dp.toPx(),
         )
         return origin + s.at + drift
     }
 
-    // 1. Connecting starlight filaments with spectral color blend and comet-tip drawing spark
+    // 1. Curved quadratic Bezier starlight filaments with travelling luminous light-bead
     for (j in 1 until shown) {
         val prevStar = f.stars[j - 1]
         val currStar = f.stars[j]
         val a = starPos(j - 1)
         val b = starPos(j)
-        val reach = if (live) DrawSpring.progress(t - currStar.start).coerceIn(0f, 1f) else 1f
-        if (reach <= 0.004f) continue
-        val end = a + (b - a) * reach
-        val dist = hypot(end.x - a.x, end.y - a.y)
+        val dx = b.x - a.x
+        val dy = b.y - a.y
+        val dist = hypot(dx, dy)
         if (dist < 1f) continue
 
+        val reach = if (live) DrawSpring.progress(t - currStar.start).coerceIn(0f, 1f) else 1f
+        if (reach <= 0.004f) continue
+
+        // Gentle perpendicular curve bow so connections read like an engraved celestial atlas
+        val nx = -dy / dist
+        val ny = dx / dist
+        val mid = Offset((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f)
+        val control = mid + Offset(nx, ny) * (dist * currStar.arcBow)
+
+        // De Casteljau subdivision for partial animated reach [0..reach]
+        val c1 = a + (control - a) * reach
+        val c2 = control + (b - control) * reach
+        val end = c1 + (c2 - c1) * reach
+
+        curvePath.reset()
+        curvePath.moveTo(a.x, a.y)
+        curvePath.quadraticTo(c1.x, c1.y, end.x, end.y)
+
         // Wide atmospheric light scatter
-        drawLine(
+        drawPath(
+            path = curvePath,
             brush = Brush.linearGradient(
                 colors = listOf(
-                    prevStar.spectral.copy(alpha = (0.09f + lockPulse * 0.14f) * alpha),
-                    currStar.spectral.copy(alpha = (0.12f + lockPulse * 0.14f) * alpha),
+                    prevStar.spectral.copy(alpha = (0.095f + lockPulse * 0.14f) * alpha),
+                    currStar.spectral.copy(alpha = (0.125f + lockPulse * 0.14f) * alpha),
                 ),
                 start = a,
                 end = end,
             ),
-            start = a,
-            end = end,
-            strokeWidth = glowWidth,
-            cap = StrokeCap.Round,
+            style = Stroke(width = glowWidth, cap = StrokeCap.Round),
             blendMode = BlendMode.Plus,
         )
-        // Crisp star-chart filament tapering slightly near nodes
-        drawLine(
+        // Crisp star-chart filament
+        drawPath(
+            path = curvePath,
             brush = Brush.linearGradient(
-                0f to prevStar.spectral.copy(alpha = (0.28f + lockPulse * 0.25f) * alpha),
-                0.5f to Color.White.copy(alpha = (0.58f + lockPulse * 0.28f) * alpha),
-                1f to currStar.spectral.copy(alpha = (0.45f + lockPulse * 0.25f) * alpha),
+                0f to prevStar.spectral.copy(alpha = (0.30f + lockPulse * 0.25f) * alpha),
+                0.5f to Color.White.copy(alpha = (0.60f + lockPulse * 0.28f) * alpha),
+                1f to currStar.spectral.copy(alpha = (0.46f + lockPulse * 0.25f) * alpha),
                 start = a,
                 end = end,
             ),
-            start = a,
-            end = end,
-            strokeWidth = lineWidth,
-            cap = StrokeCap.Round,
+            style = Stroke(width = lineWidth, cap = StrokeCap.Round),
             blendMode = BlendMode.Plus,
         )
-        // Leading spark flare while the beam is travelling across space
+
+        // Secondary whisper-thin parallel star-chart hairline on longer spans
+        if (dist > 72.dp.toPx()) {
+            val offsetVec = Offset(nx, ny) * 3.2.dp.toPx()
+            val subA = a + offsetVec
+            val subC1 = c1 + offsetVec
+            val subEnd = end + offsetVec
+            curvePath.reset()
+            curvePath.moveTo(subA.x, subA.y)
+            curvePath.quadraticTo(subC1.x, subC1.y, subEnd.x, subEnd.y)
+            drawPath(
+                path = curvePath,
+                color = Color.White.copy(alpha = (0.12f + lockPulse * 0.08f) * alpha),
+                style = Stroke(width = 0.55.dp.toPx(), cap = StrokeCap.Round),
+                blendMode = BlendMode.Plus,
+            )
+        }
+
+        // Leading comet spark while the beam travels between stars
         if (live && reach < 0.96f) {
             val sparkFade = (1f - reach) * alpha
-            stamp(sprites.core, end, 14.dp.toPx(), 0.9f * sparkFade, tint = currStar.spectral)
-            stamp(sprites.glow, end, 34.dp.toPx(), 0.28f * sparkFade, tint = currStar.spectral)
+            stamp(sprites.core, end, 15.dp.toPx(), 0.92f * sparkFade, tint = currStar.spectral)
+            stamp(sprites.glow, end, 36.dp.toPx(), 0.30f * sparkFade, tint = currStar.spectral)
         }
     }
 
-    // 2. Stars, optical bloom, and lyric typography
+    // 2. Stars, optical bloom, and crisp editorial lyric typography
     for (j in 0 until shown) {
         val s = f.stars[j]
         val at = starPos(j)
@@ -847,11 +1016,11 @@ private fun DrawScope.drawFigure(
             val seen = FadeSpring.progress(since)
 
             // Wide atmospheric corona tinted by star's spectral class
-            stamp(sprites.glow, at, 220.dp.toPx() * s.magnitude, 0.11f * seen, tint = s.spectral)
+            stamp(sprites.glow, at, 230.dp.toPx() * s.magnitude, 0.12f * seen, tint = s.spectral)
             // Subtle expanding optical lens ring when the star ignites
             if (!reduceMotion && bloom < 0.98f) {
-                val ringRadius = (12.dp + 32.dp * bloom).toPx() * s.magnitude
-                val ringAlpha = (1f - bloom) * 0.22f * seen
+                val ringRadius = (12.dp + 34.dp * bloom).toPx() * s.magnitude
+                val ringAlpha = (1f - bloom) * 0.24f * seen
                 drawCircle(
                     color = s.spectral.copy(alpha = ringAlpha),
                     radius = ringRadius,
@@ -861,22 +1030,32 @@ private fun DrawScope.drawFigure(
                 )
             }
             // Diffraction cross + incandescent white core
-            stamp(sprites.cross, at, 48.dp.toPx() * s.magnitude * (1.65f - 0.65f * bloom) * shimmer, 1f, tint = s.spectral)
-            stamp(sprites.core, at, 16.dp.toPx() * s.magnitude, 0.95f * seen)
+            stamp(sprites.cross, at, 50.dp.toPx() * s.magnitude * (1.65f - 0.65f * bloom) * shimmer, 1f, tint = s.spectral)
+            stamp(sprites.core, at, 16.dp.toPx() * s.magnitude, 0.96f * seen)
 
             val big = label(measurer, labels, s.word, big = true, density = this)
-            val grow = 0.72f + 0.28f * pop
-            val rise = (1f - pop) * 10.dp.toPx()
+            val grow = 0.74f + 0.26f * pop
+            val rise = (1f - pop) * 11.dp.toPx()
             scale(grow, grow, pivot = at) {
-                val topLeft = at + Offset(-big.size.width / 2f, -big.size.height - 15.dp.toPx() + rise)
+                val topLeft = at + Offset(-big.size.width / 2f, -big.size.height - 16.dp.toPx() + rise)
                 val wordCenter = topLeft + Offset(big.size.width / 2f, big.size.height / 2f)
-                // Soft spectral bloom behind the active lyric for optical depth
+                val stretchX = (big.size.width / big.size.height.toFloat() * 0.72f).coerceAtLeast(1.1f)
+                // Soft dark contrast cushion so white serif text stays razor-sharp over bright stars
+                stamp(
+                    sprites.shadow,
+                    wordCenter,
+                    big.size.height * 2.1f,
+                    0.65f * seen,
+                    stretch = stretchX,
+                    blendMode = BlendMode.SrcOver,
+                )
+                // Soft spectral radiance behind the active lyric
                 stamp(
                     sprites.glow,
                     wordCenter,
                     big.size.height * 2.3f,
-                    0.32f * seen,
-                    stretch = (big.size.width / big.size.height.toFloat() * 0.66f).coerceAtLeast(1f),
+                    0.30f * seen,
+                    stretch = stretchX,
                     tint = s.spectral,
                 )
                 drawText(big, color = Color.White, topLeft = topLeft, alpha = seen)
@@ -884,36 +1063,37 @@ private fun DrawScope.drawFigure(
         } else {
             val since = if (over == Long.MAX_VALUE) Long.MAX_VALUE else t - over
             val settled = if (since == Long.MAX_VALUE) 1f else FadeSpring.progress(since)
-            val starSize = ((19.dp + 4.dp * lockPulse).toPx() + 22.dp.toPx() * (1f - settled)) * s.magnitude * shimmer
+            val starSize = ((20.dp + 4.dp * lockPulse).toPx() + 22.dp.toPx() * (1f - settled)) * s.magnitude * shimmer
 
-            stamp(sprites.glow, at, 34.dp.toPx() * s.magnitude, (0.14f + lockPulse * 0.12f) * alpha, tint = s.spectral)
-            stamp(sprites.cross, at, starSize, (0.76f + lockPulse * 0.22f) * alpha, tint = s.spectral)
-            stamp(sprites.core, at, 8.dp.toPx() * s.magnitude, 0.78f * alpha)
+            stamp(sprites.glow, at, 36.dp.toPx() * s.magnitude, (0.15f + lockPulse * 0.12f) * alpha, tint = s.spectral)
+            stamp(sprites.cross, at, starSize, (0.78f + lockPulse * 0.22f) * alpha, tint = s.spectral)
+            stamp(sprites.core, at, 8.dp.toPx() * s.magnitude, 0.80f * alpha)
 
             if (settled < 0.999f && live) {
                 val big = label(measurer, labels, s.word, big = true, density = this)
-                val shrink = 1f - 0.45f * settled
+                val shrink = 1f - 0.44f * settled
                 scale(shrink, shrink, pivot = at) {
                     drawText(
                         big,
                         color = Color.White,
-                        topLeft = at + Offset(-big.size.width / 2f, -big.size.height - 15.dp.toPx()),
+                        topLeft = at + Offset(-big.size.width / 2f, -big.size.height - 16.dp.toPx()),
                         alpha = (1f - settled) * alpha,
                     )
                 }
             }
+            // Centered poetic star-atlas caption tucked cleanly below each settled star
             drawText(
                 small,
                 color = Ink.Grey,
-                topLeft = at + Offset(6.dp.toPx(), 5.dp.toPx()),
-                alpha = 0.92f * alpha * settled,
+                topLeft = at + Offset(-small.size.width / 2f, 9.dp.toPx()),
+                alpha = 0.78f * alpha * settled,
             )
         }
     }
 }
 
 private val BigWord = TextStyle(fontFamily = Serif, fontWeight = FontWeight.W500, fontSize = 34.sp, lineHeight = 38.sp)
-private val SmallWord = TextStyle(fontFamily = Sans, fontWeight = FontWeight.W500, fontSize = 10.sp, lineHeight = 12.sp)
+private val SmallWord = TextStyle(fontFamily = Sans, fontWeight = FontWeight.W500, fontSize = 10.sp, lineHeight = 12.sp, letterSpacing = 0.4.sp)
 
 private fun label(
     measurer: TextMeasurer,
