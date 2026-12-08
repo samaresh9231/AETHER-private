@@ -50,8 +50,8 @@ import kotlinx.coroutines.withContext
  * [LyricClock]: the display's own frame times, leaning onto [positionNow], so the pen moves the same
  * distance every frame.
  *
- * Enhanced with spatial 3D tilt parallax (interactive drag + subtle ambient float), Macro-to-Tapestry
- * dynamic camera zoom driven by [GapType] and playhead velocity, and atmospheric depth lighting.
+ * Enhanced with spatial 3D tilt parallax (interactive drag + subtle ambient float), dynamic camera
+ * zoom, and atmospheric depth lighting.
  */
 @Composable
 internal fun ContinuousLine(
@@ -123,15 +123,9 @@ internal fun ContinuousLine(
                 current.frameAt(playhead.shown, isReduced, frame)
                 first = false
 
-                // Determine active musical gap/phrasing state for Macro-to-Tapestry camera zoom.
-                val gapType = currentGapType(script, at)
-                val speedBoost = (abs(playhead.velocity).toFloat() * 0.045f).coerceIn(0f, 0.09f)
-
                 val targetZoom = when {
                     isReduced -> 1f
-                    playhead.travelling -> (0.93f - speedBoost).coerceAtLeast(0.84f)
-                    gapType == GapType.INSTRUMENTAL -> 0.90f
-                    gapType == GapType.PAUSE -> 0.97f
+                    playhead.travelling -> 0.89f
                     isAdvancing -> 1.035f
                     else -> 1f
                 }
@@ -139,7 +133,6 @@ internal fun ContinuousLine(
                 val targetGlow = when {
                     isReduced -> 0.07f
                     playhead.travelling -> 0.14f
-                    gapType == GapType.INSTRUMENTAL -> 0.12f
                     isAdvancing -> 0.095f
                     else -> 0.065f
                 }
@@ -255,14 +248,6 @@ internal fun ContinuousLine(
             }
         }
     }
-}
-
-private fun currentGapType(script: LineScript, atMs: Long): GapType {
-    if (script.phrases.isEmpty()) return GapType.INSTRUMENTAL
-    val idx = script.phraseIndexAt(atMs)
-    if (idx < 0) return GapType.INSTRUMENTAL
-    val phrase = script.phrases[idx]
-    return if (atMs > phrase.endMs) script.gapTypeAfter(idx) else GapType.BREATH
 }
 
 /**
