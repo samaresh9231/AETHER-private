@@ -23,9 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -207,45 +205,78 @@ internal fun ContinuousLine(
         ) {
             @Suppress("UNUSED_EXPRESSION")
             tick // read in the draw phase: a new frame redraws without recomposing
-            drawRect(LineInk.Paper)
+            drawRect(Color.Black)
 
-            if (size.width > 0f && size.height > 0f) {
-                val maxDim = maxOf(size.width, size.height)
-                val lightCenter = Offset(
-                    x = size.width * (0.5f + stageTiltX * 0.14f),
-                    y = size.height * (0.48f + stageTiltY * 0.14f),
-                )
+            if (size.width <= 0f || size.height <= 0f || current.sections.isEmpty()) return@Canvas
 
-                // Soft atmospheric studio backlight behind the ink so white calligraphy floats with depth.
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            Color(0xFF9EC5FF).copy(alpha = ambientGlow),
-                            Color(0xFF4A6FA5).copy(alpha = ambientGlow * 0.35f),
-                            Color.Transparent,
-                        ),
-                        center = lightCenter,
-                        radius = maxDim * 0.72f,
+            val maxDim = maxOf(size.width, size.height)
+            val lightCenter = Offset(
+                x = size.width * (0.5f + stageTiltX * 0.14f),
+                y = size.height * (0.48f + stageTiltY * 0.14f),
+            )
+
+            // Soft atmospheric studio backlight behind the ink so white calligraphy floats with depth.
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        Color(0xFF9EC5FF).copy(alpha = ambientGlow),
+                        Color(0xFF4A6FA5).copy(alpha = ambientGlow * 0.35f),
+                        Color.Transparent,
+                    ),
+                    center = lightCenter,
+                    radius = maxDim * 0.72f,
+                ),
+            )
+
+            val emPx = size.width / current.viewWidth
+            val originX = size.width * 0.5f - frame.cameraX * emPx
+            val originY = size.height * 0.5f - frame.cameraY * emPx
+            val halfW = size.width * 0.5f / emPx + 1.2f
+            val halfH = size.height * 0.5f / emPx + 1.2f
+            val activeIdx = frame.section.coerceIn(0, current.sections.lastIndex)
+            val firstIdx = (activeIdx - 6).coerceAtLeast(0)
+
+            for (i in firstIdx..activeIdx) {
+                val sec = current.sections[i]
+                val visible = i == activeIdx || (
+                    sec.maxX >= frame.cameraX - halfW &&
+                        sec.minX <= frame.cameraX + halfW &&
+                        sec.maxY >= frame.cameraY - halfH &&
+                        sec.minY <= frame.cameraY + halfH
+                    )
+                if (!visible) continue
+
+                val geom = current.geometry(i)
+                val revealTau = if (i == activeIdx) frame.tau else geom.path.length
+                val ageFade = if (i == activeIdx) 1f else (1f - (activeIdx - i) * 0.16f).coerceIn(0.22f, 0.85f)
+
+                painter.draw(
+                    drawScope = this,
+                    path = geom.path,
+                    originX = originX,
+                    originY = originY,
+                    emPx = emPx,
+                    state = LineVisualState(
+                        revealTau = revealTau,
+                        tiltX = if (reduced) 0f else stageTiltX,
+                        tiltY = if (reduced) 0f else stageTiltY,
+                        beatEnergy = if (reduced) 0f else frame.swell.coerceIn(0f, 1f),
+                        ageFade = ageFade,
                     ),
                 )
             }
 
-            drawIntoCanvas { painter.draw(it.nativeCanvas, size.width, size.height, current, frame, reduced) }
-
-            if (size.width > 0f && size.height > 0f) {
-                val maxDim = maxOf(size.width, size.height)
-                // Subtle optical vignette to frame the 3D tilted stage cleanly.
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            Color.Black.copy(alpha = 0.38f),
-                        ),
-                        center = Offset(size.width * 0.5f, size.height * 0.5f),
-                        radius = maxDim * 0.85f,
+            // Subtle optical vignette to frame the 3D tilted stage cleanly.
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        Color.Black.copy(alpha = 0.38f),
                     ),
-                )
-            }
+                    center = Offset(size.width * 0.5f, size.height * 0.5f),
+                    radius = maxDim * 0.85f,
+                ),
+            )
         }
     }
 }
