@@ -141,6 +141,7 @@ import app.aether.core.designsystem.glass.rememberLiquidState
 import app.aether.core.designsystem.glass.translucent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.drawscope.rotate
@@ -409,6 +410,11 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
                     treatment = treatment,
                     microtype = if (coverWords) microtype(track, state, lyrics) else emptyList(),
                     onSwipe = { dir -> haptics.strong(); if (dir > 0) actions.playback.previous() else actions.playback.next() },
+                    onDoubleTap = {
+                        haptics.strong()
+                        if (!liked) scope.launch { container.library.setLiked(track, true) }
+                    },
+                    tint = { smokePalette.highlight },
                     veil = { morph.veil.floatValue },
                     instant = { morph.carrying },
                     modifier = Modifier
@@ -446,6 +452,7 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
                     moving = landed,
                     onArtist = { track.artists.firstOrNull { it.id != null }?.id?.let { actions.go(Route.Artist(it)) } },
                     onAlbum = { track.album?.id?.let { actions.go(Route.Album(it)) } },
+                    tint = { smokePalette.highlight },
                     modifier = Modifier.at(stage.song).bloom(window, player),
                 )
             },
@@ -464,7 +471,10 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
                     Glyph.Down,
                     "Close",
                     onClose,
-                    Modifier.at(stage.close).graphicsLayer { if (window == null) alpha = ((player.value - 0.86f) / 0.14f).coerceIn(0f, 1f) },
+                    Modifier
+                        .at(stage.close)
+                        .tactilePress(pressedScale = 0.88f, glowColor = { smokePalette.highlight })
+                        .graphicsLayer { if (window == null) alpha = ((player.value - 0.86f) / 0.14f).coerceIn(0f, 1f) },
                     backdrop = null,
                 )
                 // One key for the moving picture, kept: a song's film, or a music video itself.
@@ -479,7 +489,10 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
                             container.settings.setSongVideo(!songVideo)
                             if (!songVideo && !track.isVideo && !artAllowed) actions.keep.note("Apple Music's films need Artist and album art in Settings")
                         },
-                        Modifier.at(stage.film).graphicsLayer { if (window == null) alpha = ((player.value - 0.86f) / 0.14f).coerceIn(0f, 1f) },
+                        Modifier
+                            .at(stage.film)
+                            .tactilePress(pressedScale = 0.88f, glowColor = { smokePalette.highlight })
+                            .graphicsLayer { if (window == null) alpha = ((player.value - 0.86f) / 0.14f).coerceIn(0f, 1f) },
                         lit = songVideo,
                         backdrop = null,
                     )
@@ -492,7 +505,10 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
                         haptics.tick()
                         castSheet.show()
                     },
-                    Modifier.at(stage.cast).graphicsLayer { if (window == null) alpha = ((player.value - 0.86f) / 0.14f).coerceIn(0f, 1f) },
+                    Modifier
+                        .at(stage.cast)
+                        .tactilePress(pressedScale = 0.88f, glowColor = { smokePalette.highlight })
+                        .graphicsLayer { if (window == null) alpha = ((player.value - 0.86f) / 0.14f).coerceIn(0f, 1f) },
                     lit = cast.casting,
                     backdrop = null,
                 )
@@ -523,14 +539,35 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
                     state = state,
                     liked = liked,
                     hasLyrics = !playingVideo && lyrics is Load.Ready && lyrics.value != null,
+                    palette = smokePalette,
                     onLike = { scope.launch { container.library.setLiked(track, !liked) } },
                     onLyrics = { if (playingVideo) actions.keep.note("Videos play without lyrics") else lyricsPane.show() },
                     onQueue = { queueSheet.show() },
                     onMore = { actions.openMenu(track) },
                     pullUp = Modifier.dragsOpen(queueSheet),
                 )
-                GlassCircle(Glyph.Previous, "Previous", { haptics.strong(); actions.playback.previous() }, Modifier.at(stage.previous), size = stage.key, iconSize = 19.dp, backdrop = null)
-                GlassCircle(Glyph.Next, "Next", { haptics.strong(); actions.playback.next() }, Modifier.at(stage.next), size = stage.key, iconSize = 19.dp, backdrop = null)
+                GlassCircle(
+                    Glyph.Previous,
+                    "Previous",
+                    { haptics.strong(); actions.playback.previous() },
+                    Modifier
+                        .at(stage.previous)
+                        .tactilePress(pressedScale = 0.88f, nudgeX = (-3).dp, glowColor = { smokePalette.highlight }),
+                    size = stage.key,
+                    iconSize = 19.dp,
+                    backdrop = null,
+                )
+                GlassCircle(
+                    Glyph.Next,
+                    "Next",
+                    { haptics.strong(); actions.playback.next() },
+                    Modifier
+                        .at(stage.next)
+                        .tactilePress(pressedScale = 0.88f, nudgeX = 3.dp, glowColor = { smokePalette.highlight }),
+                    size = stage.key,
+                    iconSize = 19.dp,
+                    backdrop = null,
+                )
                }
                if (window != null) {
                    val place = remember(printSpot, density) {
@@ -559,6 +596,92 @@ fun NowPlaying(player: DragState, onClose: () -> Unit, menu: (@Composable () -> 
             },
         )
     }
+}
+
+/**
+ * Classy, non-consuming tactile press animation: spring scale depression, optional directional
+ * nudge (for previous/next), luminous radial press aura, and a delicate hairline ring on release.
+ */
+@Composable
+private fun Modifier.tactilePress(
+    pressedScale: Float = 0.90f,
+    nudgeX: Dp = 0.dp,
+    glowColor: () -> Color = { Ink.White },
+    glowAlpha: Float = 0.22f,
+    showRipple: Boolean = true,
+): Modifier {
+    val reduce = LocalReduceMotion.current
+    val scope = rememberCoroutineScope()
+    val press = remember { Animatable(0f) }
+    val ripple = remember { Animatable(0f) }
+
+    return this
+        .pointerInput(Unit) {
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false)
+                if (!reduce) {
+                    scope.launch { press.animateTo(1f, Motion.snappy()) }
+                }
+                do {
+                    val event = awaitPointerEvent()
+                } while (event.changes.any { it.pressed })
+                if (!reduce) {
+                    scope.launch { press.animateTo(0f, Motion.bouncy()) }
+                    if (showRipple) {
+                        scope.launch {
+                            ripple.snapTo(0.01f)
+                            ripple.animateTo(1f, tween(420, easing = Motion.Editorial))
+                            ripple.snapTo(0f)
+                        }
+                    }
+                }
+            }
+        }
+        .graphicsLayer {
+            val p = press.value
+            if (p > 0.0005f) {
+                val s = 1f - (1f - pressedScale) * p
+                scaleX = s
+                scaleY = s
+                if (nudgeX != 0.dp) {
+                    translationX = nudgeX.toPx() * p
+                }
+            }
+        }
+        .drawWithContent {
+            val r = ripple.value
+            val p = press.value
+            if (p > 0.005f || r > 0.005f) {
+                val c = glowColor()
+                val maxR = size.maxDimension * 0.72f
+                if (p > 0.005f) {
+                    val auraR = (maxR * (0.75f + 0.25f * p)).coerceAtLeast(1f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                c.copy(alpha = glowAlpha * p),
+                                Color.Transparent,
+                            ),
+                            center = center,
+                            radius = auraR,
+                        ),
+                        radius = auraR,
+                        center = center,
+                    )
+                }
+                if (r > 0.005f) {
+                    val fade = (1f - r) * (1f - r)
+                    val ringR = (size.minDimension * 0.40f + size.minDimension * 0.46f * r).coerceAtLeast(1f)
+                    drawCircle(
+                        color = c.copy(alpha = 0.34f * fade),
+                        radius = ringR,
+                        center = center,
+                        style = Stroke(width = (1.35.dp.toPx() * (1f - 0.5f * r)).coerceAtLeast(0.5f)),
+                    )
+                }
+            }
+            drawContent()
+        }
 }
 
 /** A place on the screen: its top-left corner and its size. */
@@ -637,13 +760,32 @@ private class Stage(w: Dp, h: Dp, top: Dp, bottom: Dp) {
  * decoder measured. A line too long for the screen drifts slowly sideways, fading at its edges.
  */
 @Composable
-private fun Song(track: Track, state: PlaybackState, moving: Boolean, onArtist: () -> Unit, onAlbum: () -> Unit, modifier: Modifier) {
+private fun Song(
+    track: Track,
+    state: PlaybackState,
+    moving: Boolean,
+    onArtist: () -> Unit,
+    onAlbum: () -> Unit,
+    modifier: Modifier,
+    tint: () -> Color = { Ink.White },
+) {
     val (name, aside) = remember(track.title) { splitTitle(track.title) }
     // Playing from one of the listener's own sources, an exact copy: said beside what the decoder measured.
     val served by LocalContainer.current.sources.served.collectAsStateWithLifecycle()
     val from = served[track.id]?.takeIf { it.isNotBlank() }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-        Drift(Modifier.then(if (track.album?.id != null) Modifier.quietClick(onAlbum) else Modifier), moving) {
+        Drift(
+            Modifier.then(
+                if (track.album?.id != null) {
+                    Modifier
+                        .tactilePress(pressedScale = 0.96f, glowColor = tint, glowAlpha = 0.10f, showRipple = false)
+                        .quietClick(onAlbum)
+                } else {
+                    Modifier
+                },
+            ),
+            moving,
+        ) {
             app.aether.core.designsystem.component.MarkedLine(name, track.explicit, SongTitle)
         }
         if (aside != null) {
@@ -651,7 +793,12 @@ private fun Song(track: Track, state: PlaybackState, moving: Boolean, onArtist: 
             Drift(moving = moving) { Txt(aside, Type.Meta, color = Ink.Grey, maxLines = 1) }
         }
         Spacer(Modifier.height(5.dp))
-        Drift(Modifier.quietClick(onArtist), moving) { Txt(track.artistLine, Type.Body, color = Ink.Grey, maxLines = 1) }
+        Drift(
+            Modifier
+                .tactilePress(pressedScale = 0.96f, glowColor = tint, glowAlpha = 0.10f, showRipple = false)
+                .quietClick(onArtist),
+            moving,
+        ) { Txt(track.artistLine, Type.Body, color = Ink.Grey, maxLines = 1) }
         Spacer(Modifier.height(7.dp))
         when (state.status) {
             // The loader's dots only while they can be seen: closed, it would draw for no one.
@@ -750,6 +897,7 @@ private fun RingControls(
     state: PlaybackState,
     liked: Boolean,
     hasLyrics: Boolean,
+    palette: AnimatedSmokePalette,
     onLike: () -> Unit,
     onLyrics: () -> Unit,
     onQueue: () -> Unit,
@@ -757,7 +905,28 @@ private fun RingControls(
     pullUp: Modifier,
 ) {
     val actions = LocalActions.current
+    val reduce = LocalReduceMotion.current
     val playing = state.isPlaying || state.status == PlaybackStatus.BUFFERING || state.status == PlaybackStatus.LOADING
+    val likePop = remember { Animatable(1f) }
+    var prevLiked by remember { mutableStateOf(liked) }
+    LaunchedEffect(liked) {
+        if (liked && !prevLiked && !reduce) {
+            likePop.snapTo(0.82f)
+            likePop.animateTo(1.26f, Motion.snappy())
+            likePop.animateTo(1f, Motion.bouncy())
+        }
+        prevLiked = liked
+    }
+    val playPulse = remember { Animatable(0f) }
+    var prevPlaying by remember { mutableStateOf(playing) }
+    LaunchedEffect(playing) {
+        if (playing != prevPlaying && !reduce) {
+            playPulse.snapTo(0.01f)
+            playPulse.animateTo(1f, tween(480, easing = Motion.Editorial))
+            playPulse.snapTo(0f)
+        }
+        prevPlaying = playing
+    }
     val keys = listOf(
         RingKey(Glyph.Shuffle, if (state.shuffle) "Shuffle on" else "Shuffle off", on = state.shuffle) { actions.playback.setShuffle(!state.shuffle) },
         RingKey(if (liked) Glyph.HeartFilled else Glyph.Heart, if (liked) "Liked" else "Like", on = liked, onClick = onLike),
@@ -817,6 +986,7 @@ private fun RingControls(
         val mid = (stage.ringInner + stage.ringOuter) / 2
         keys.forEachIndexed { i, k ->
             val a = angleOf(i)
+            val isHeart = i == 1
             Box(
                 Modifier
                     .offset(
@@ -825,20 +995,53 @@ private fun RingControls(
                     )
                     .size(48.dp)
                     .semantics { role = Role.Button; contentDescription = k.label }
+                    .tactilePress(
+                        pressedScale = if (k.primary) 0.84f else 0.86f,
+                        glowColor = { if (k.primary || k.on) palette.highlight else Ink.White },
+                        glowAlpha = if (k.primary) 0.30f else 0.20f,
+                    )
+                    .then(
+                        if (k.primary) {
+                            Modifier.drawBehind {
+                                val pr = playPulse.value
+                                if (pr > 0.005f) {
+                                    val fade = (1f - pr) * (1f - pr)
+                                    drawCircle(
+                                        color = palette.highlight.copy(alpha = 0.42f * fade),
+                                        radius = (size.minDimension * 0.32f + size.minDimension * 0.48f * pr).coerceAtLeast(1f),
+                                        center = center,
+                                        style = Stroke(width = 1.2.dp.toPx()),
+                                    )
+                                }
+                            }
+                        } else {
+                            Modifier
+                        },
+                    )
                     .clip(CircleShape)
                     .then(pullUp)
                     .quietClick(k.onClick),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    k.glyph,
-                    size = if (k.primary) 24.dp else 19.dp,
-                    color = when {
-                        k.primary || k.on -> Ink.White
-                        k.dim -> Ink.Dim
-                        else -> Ink.White.copy(alpha = 0.78f)
+                Box(
+                    Modifier.graphicsLayer {
+                        if (isHeart) {
+                            val s = likePop.value
+                            scaleX = s
+                            scaleY = s
+                        }
                     },
-                )
+                ) {
+                    Icon(
+                        k.glyph,
+                        size = if (k.primary) 24.dp else 19.dp,
+                        color = when {
+                            k.primary || k.on -> Ink.White
+                            k.dim -> Ink.Dim
+                            else -> Ink.White.copy(alpha = 0.78f)
+                        },
+                    )
+                }
             }
         }
     }
@@ -991,6 +1194,8 @@ private fun Print(
     microtype: List<String>,
     onSwipe: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    onDoubleTap: () -> Unit = {},
+    tint: () -> Color = { Ink.White },
     /** How much of it shows: Automix's dots stand in for it while they carry a change of song. */
     veil: () -> Float = { 1f },
     /** A change of song made under Automix's dots: the new cover is simply there. */
@@ -1001,6 +1206,14 @@ private fun Print(
     val sheets = remember { mutableStateListOf(PrintSheet(track, arriving = false, fromAbove = false)) }
     var lastIndex by remember { mutableIntStateOf(index) }
     val drag = remember { Animatable(0f) }
+    // Subtle 3D touch tilt, press depth, and glass sheen tracking the finger.
+    val touchPress = remember { Animatable(0f) }
+    val tiltX = remember { Animatable(0f) }
+    val tiltY = remember { Animatable(0f) }
+    var sheenPos by remember { mutableStateOf(Offset.Zero) }
+    // Double-tap editorial heart + expanding ring burst at the tap point.
+    val likeBurst = remember { Animatable(0f) }
+    var burstPos by remember { mutableStateOf(Offset.Unspecified) }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(track.id) {
@@ -1038,10 +1251,65 @@ private fun Print(
                 val pull = FluidSpring.rubberBand(drag.value, size.width.coerceAtLeast(1f))
                 translationX = pull * 0.6f
                 rotationZ = pull / 600f
+                val p = touchPress.value
+                val scale = 1f - 0.018f * p
+                scaleX = scale
+                scaleY = scale
+                if (!reduce) {
+                    cameraDistance = 14f * density
+                    rotationX = tiltX.value
+                    rotationY = tiltY.value + (pull / 65f).coerceIn(-6f, 6f)
+                }
                 // It gives way to the song's film, and comes back when that goes; and to Automix's dots.
                 alpha = (1f - filmUp().coerceIn(0f, 1f)) * veil()
                 clip = true
                 shape = Corners.Medium
+            }
+            // Non-consuming finger tracker for 3D glass tilt & specular sheen.
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    sheenPos = down.position
+                    if (!reduce) {
+                        val nx = ((down.position.x / size.width.coerceAtLeast(1)) - 0.5f) * 2f
+                        val ny = ((down.position.y / size.height.coerceAtLeast(1)) - 0.5f) * 2f
+                        scope.launch { touchPress.animateTo(1f, Motion.snappy()) }
+                        scope.launch { tiltX.animateTo((-ny * 5.2f).coerceIn(-6f, 6f), Motion.snappy()) }
+                        scope.launch { tiltY.animateTo((nx * 5.2f).coerceIn(-6f, 6f), Motion.snappy()) }
+                    }
+                    do {
+                        val event = awaitPointerEvent()
+                        val active = event.changes.firstOrNull { it.pressed }
+                        if (active != null && !reduce) {
+                            sheenPos = active.position
+                            val nx = ((active.position.x / size.width.coerceAtLeast(1)) - 0.5f) * 2f
+                            val ny = ((active.position.y / size.height.coerceAtLeast(1)) - 0.5f) * 2f
+                            scope.launch { tiltX.snapTo((-ny * 5.2f).coerceIn(-6f, 6f)) }
+                            scope.launch { tiltY.snapTo((nx * 5.2f).coerceIn(-6f, 6f)) }
+                        }
+                    } while (event.changes.any { it.pressed })
+                    if (!reduce) {
+                        scope.launch { touchPress.animateTo(0f, Motion.bouncy()) }
+                        scope.launch { tiltX.animateTo(0f, Motion.bouncy()) }
+                        scope.launch { tiltY.animateTo(0f, Motion.bouncy()) }
+                    }
+                }
+            }
+            // Double-tap anywhere on the cover to like with a subtle burst.
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onDoubleTap = { pos ->
+                        onDoubleTap()
+                        if (!reduce) {
+                            burstPos = pos
+                            scope.launch {
+                                likeBurst.snapTo(0.01f)
+                                likeBurst.animateTo(1f, tween(620, easing = Motion.Editorial))
+                                likeBurst.snapTo(0f)
+                            }
+                        }
+                    },
+                )
             }
             .pointerInput(Unit) {
                 // Sideways only: a vertical pull belongs to Now Playing itself.
@@ -1090,6 +1358,95 @@ private fun Print(
             }
         }
         Microtype(microtype, Modifier.fillMaxSize())
+        // Specular touch sheen, luminous cover hairline, and double-tap halo ring.
+        Spacer(
+            Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    val accent = tint()
+                    val p = touchPress.value
+                    if (p > 0.005f) {
+                        val r = (size.maxDimension * 0.65f).coerceAtLeast(1f)
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = 0.16f * p),
+                                    accent.copy(alpha = 0.08f * p),
+                                    Color.Transparent,
+                                ),
+                                center = sheenPos,
+                                radius = r,
+                            ),
+                            radius = r,
+                            center = sheenPos,
+                        )
+                    }
+                    // Subtle museum-glass rim that brightens softly when held.
+                    val cornerPx = PrintCorner.toPx()
+                    val rimAlpha = 0.14f + 0.24f * p
+                    drawRoundRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = rimAlpha),
+                                accent.copy(alpha = rimAlpha * 0.45f),
+                                Color.White.copy(alpha = rimAlpha * 0.35f),
+                            ),
+                        ),
+                        cornerRadius = CornerRadius(cornerPx, cornerPx),
+                        style = Stroke(width = 0.85.dp.toPx()),
+                    )
+                    // Double-tap like halo at the tap location.
+                    val b = likeBurst.value
+                    if (b > 0.005f && burstPos != Offset.Unspecified) {
+                        val fade = (1f - b) * (1f - b)
+                        val haloR = (20.dp.toPx() + 68.dp.toPx() * b).coerceAtLeast(1f)
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    accent.copy(alpha = 0.36f * fade),
+                                    Color.Transparent,
+                                ),
+                                center = burstPos,
+                                radius = haloR,
+                            ),
+                            radius = haloR,
+                            center = burstPos,
+                        )
+                        drawCircle(
+                            color = Color.White.copy(alpha = 0.62f * fade),
+                            radius = haloR * 0.72f,
+                            center = burstPos,
+                            style = Stroke(width = (1.5.dp.toPx() * (1f - 0.6f * b)).coerceAtLeast(0.5f)),
+                        )
+                    }
+                },
+        )
+        // Floating editorial heart icon on double-tap.
+        val b = likeBurst.value
+        if (b > 0.005f && burstPos != Offset.Unspecified) {
+            val density = LocalDensity.current
+            val heartScale = if (b < 0.28f) 0.55f + (b / 0.28f) * 0.65f else 1.2f - ((b - 0.28f) / 0.72f) * 0.25f
+            val heartAlpha = if (b < 0.18f) b / 0.18f else ((1f - b) / 0.82f).coerceIn(0f, 1f)
+            val liftPx = with(density) { (26.dp.toPx() * b) }
+            Box(
+                Modifier
+                    .offset {
+                        IntOffset(
+                            (burstPos.x - 24.dp.toPx()).roundToInt(),
+                            (burstPos.y - 24.dp.toPx() - liftPx).roundToInt(),
+                        )
+                    }
+                    .size(48.dp)
+                    .graphicsLayer {
+                        scaleX = heartScale
+                        scaleY = heartScale
+                        alpha = heartAlpha
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Glyph.HeartFilled, size = 34.dp, color = Ink.White)
+            }
+        }
     }
 }
 
